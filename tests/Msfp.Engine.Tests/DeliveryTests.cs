@@ -572,7 +572,13 @@ public sealed class DeliveryTests
         }
 
         Assert.Single(s.Exchanges("previews")); // one previews call for the copy
-        Assert.NotEmpty(await s.B.Engine.PreviewSheetAsync(s.OnB, Film, copies[0].Id, 1)); // kept
+        // Kept: and each caller has its own copy, so a host changing the
+        // bytes it got changes no later viewer's sheet.
+        var first = await s.B.Engine.PreviewSheetAsync(s.OnB, Film, copies[0].Id, 1);
+        var whole = first.ToArray();
+        Array.Clear(first);
+        Assert.Equal(whole, await s.B.Engine.PreviewSheetAsync(s.OnB, Film, copies[0].Id, 1));
+        Assert.Single(s.Exchanges("previews"));
         Assert.Empty(s.A.Engine.Playbacks());
         Assert.Empty(h.Starts());
         Assert.Equal(MsfpError.NotFound, await ErrorOf(() => s.B.Engine.PreviewSheetAsync(s.OnB, Film, copies[0].Id, 2)));

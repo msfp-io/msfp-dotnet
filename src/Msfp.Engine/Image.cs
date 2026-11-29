@@ -305,7 +305,7 @@ public sealed partial class MsfpEngine
             {
                 using var res = await RelayGetAsync(p, CatalogRules.ImageUrl(root, ticket), "", cts.Token).ConfigureAwait(false);
                 var headers = new ResponseHeaders(res);
-                if (headers.GetValues("Content-Encoding").Any(c => !c.Trim().Equals("identity", StringComparison.OrdinalIgnoreCase)))
+                if (headers.Coded())
                 {
                     throw new MsfpException(MsfpError.Unreachable, "a coded image");
                 }

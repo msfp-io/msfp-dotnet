@@ -3,9 +3,6 @@ namespace Msfp.Protocol;
 /// <summary>Unix seconds against <see cref="DateTimeOffset"/>, for any integer MSFP allows (up to 2^53 − 1, past year 9999).</summary>
 internal static class UnixTime
 {
-    /// <summary>now − when, in seconds (fractions dropped toward the past), without overflow.</summary>
-    public static Int128 SecondsSince(DateTimeOffset now, long when) => (Int128)now.ToUnixTimeSeconds() - when;
-
     /// <summary>Whether a date in Unix seconds is within skew of now.</summary>
     public static bool Within(DateTimeOffset now, long when, TimeSpan skew)
     {

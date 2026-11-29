@@ -24,12 +24,11 @@ public static partial class Address
     /// <summary>
     /// Lets addresses be plain http, as MSFP allows an implementation's
     /// tests to (MSFP core section 3.1): outside the protocol, never for
-    /// servers in use. Off by default; process-wide.
+    /// servers in use. Off by default; process-wide, until turned off again
+    /// (an engine opened with MsfpConfig.PlainHttpForTests turns it on, and
+    /// off once no such engine is open).
     /// </summary>
     public static void AllowPlainHttpForTests(bool on) => s_plainHttp = on;
-
-    /// <summary>Whether the test switch of <see cref="AllowPlainHttpForTests"/> is on.</summary>
-    public static bool PlainHttpAllowed => s_plainHttp;
 
     [GeneratedRegex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\z")]
     private static partial Regex LabelRe();

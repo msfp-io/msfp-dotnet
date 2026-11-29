@@ -1,5 +1,58 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- A request cancelled while it waited for a slot in all (the server
+  full) no longer keeps its peer's slot: before, each such cancel took
+  one of the peer's requests at once for good (strangers share one key,
+  so incoming pairing could lock up for all), until a restart.
+- A call to a peer is bounded by its 15 seconds in all, the answer's
+  body included: before, HttpClient's timeout ended at the headers, and
+  a peer trickling its body held `RedeemCodeAsync`, `CheckAsync` and the
+  rest until the host's token. A body that takes too long fails as
+  `Unreachable` with the reading failure `timeout`; a connection cut in
+  the middle of the body is `Unreachable`, no longer a raw `IOException`
+  out of the public methods, and both count toward backing off.
+- `Dispose` cancels the calls under way and the background work, waits
+  for the background work (5 seconds at most), then disposes the clients
+  to peers. The engine's locks are no longer disposed, so work still
+  under way (a relay, a reading, a host's request) never throws
+  `ObjectDisposedException` when it releases one; a call after `Dispose`
+  is refused `Unreachable`, and `RunAsync` after it returns at once.
+- `PreviewSheetAsync` gives each caller its own array: a host that changes
+  the bytes it got no longer changes the sheet kept for later viewers.
+- `JsonFileStore.Dispose` waits for a commit under way (30 seconds at
+  most) before it lets another process open the directory; an update
+  after it is refused with `ObjectDisposedException`.
+- `MsfpConfig.PlainHttpForTests` turns plain http on only while an engine
+  opened with it is open: disposing the last one turns it off again
+  (the switch is still process-wide, as the config's doc now says).
+- The clients to peers are made once per set of pins in any order, and
+  the hourly work lets go of those for pins no peer has (a peer's
+  certificate renewed, a peer gone); before, every set ever seen kept
+  its client until the engine was disposed.
+- The ffprobe runner ends its output readers before it disposes the
+  process (killed if still running) and its token: no reader left
+  running on disposed objects, no unobserved task exception.
+- A socket whose connect is cancelled (the connect's 10 seconds, or the
+  call's token) is closed at once, not left to the finalizer.
+- `PeersAsync` sorts by name ordinally, case ignored: the same order on
+  every machine, whatever the process's culture.
+
+### Changed
+- `GroupState.Members`, `Banned`, `Reasons`, `WasBanned` and `Excluded`
+  are read-only (`IReadOnlyDictionary`, `IReadOnlyList`): a caller can no
+  longer change what the state answers.
+- Removed `Address.PlainHttpAllowed`, used by nothing.
+- README: the version numbers are no longer said to be shared with
+  msfp-go's (0.10.x-preview is msfp-go 0.11.x, 0.9.0-preview is 0.10.0);
+  0.9.0-preview and later, not 0.8.0-preview, speak the draft as revised
+  by proposals 16, 17 and 19; the idle limit is twice play's
+  `progressSeconds`, not 2 minutes; the NuGet line says previews are
+  published as each version is tagged. SECURITY.md cites proposal 19
+  too.
+
 ## v0.10.2-preview (2026-11-29): groups: events and answers only from their own member
 
 ### Security

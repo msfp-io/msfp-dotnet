@@ -19,8 +19,10 @@ it writes none of the protocol itself.
 - The protocol: [msfp-io/msfp-spec](https://github.com/msfp-io/msfp-spec),
   version 0 as revised by proposals 16, 17 and 19, still a draft until
   version 1 ([spec/v0](https://github.com/msfp-io/msfp-spec/tree/main/spec/v0)).
-  0.8.0-preview and later speak the revised draft; 0.7.1-preview and
-  before speak the draft before it, and servers on the two don't pair.
+  0.9.0-preview and later speak it; 0.8.x-preview speaks the draft as
+  revised by proposals 16 and 17 alone, which doesn't talk with it on
+  every point, and 0.7.1-preview and before speak the draft before that,
+  and servers on those don't pair with these.
 - The media language MSFP carries between servers:
   [MSFP Media](https://github.com/msfp-io/msfp-media) version 0 (titles,
   copies, listing, playing, fetching), split out of MSFP by proposal 19.
@@ -39,7 +41,8 @@ it writes none of the protocol itself.
   [msfp-go](https://github.com/msfp-io/msfp-go), in .NET's own style.
 
 **Status: 0.10.2-preview**, published on NuGet as previews (`Msfp.Engine`,
-`Msfp.Protocol`, `Msfp.Describe`); before 1.0 the API may change. The protocol layer is complete
+`Msfp.Protocol`, `Msfp.Describe`) as each version is tagged; before 1.0
+the API may change. The protocol layer is complete
 and passes every test vector of MSFP version 0. The engine pairs (keys,
 codes, `pair`, `hello`, accepting and ending, signed answers, limits),
 rotates and revokes its key (with its next key, or replaced without it),
@@ -347,8 +350,8 @@ its local titles too); `want <id>` in the second reads them, `titles
 `ffplay -tls_verify 0` plays through the second
 server; `pause <playback>`, `resume <playback>` and `stop <playback>`
 follow, and until the stop the example reports the playback every
-minute, as a host must (a peer ends a playback it hears nothing of for 2
-minutes). `limits <id> 2 1 1 3 8000 2` in the first allows the second 2
+minute, as a host must (a peer ends a playback it hears nothing of for
+twice its answer's `progressSeconds`, 90 seconds at the least). `limits <id> 2 1 1 3 8000 2` in the first allows the second 2
 streams, 1 transcode, 1 download at once, 3 a day at 8,000 kbit/s, and 2
 scans a day; `download <id> <key>` in the second then prints the URL of
 the file to save, `late <download> <ms>` sends a late report of it, and
@@ -362,14 +365,20 @@ requests waiting, and `pair <group> <mail>` to accept one. Relations:
 
 ## Versions
 
-The library follows [semantic versioning](https://semver.org). Its
-major.minor version is shared with the other MSFP engine: msfp-dotnet
-0.8.x-preview follows the same API design as msfp-go 0.8.x (the spec's api/).
-Patch versions are each library's own. The library's version is separate
-from the protocol's: from 0.4.0-preview it speaks MSFP version 0, groups
-included; 0.2.0-preview and before speak the same protocol numbered 1, and
-the two don't talk. From 0.8.0-preview it speaks version 0 as revised
-(proposals 16 and 17), which doesn't talk with 0.7.1-preview and before either.
+The library follows [semantic versioning](https://semver.org). Its version
+numbers are its own, not msfp-go's: the two engines follow the same API
+design (the spec's api/) and change together, but their numbers have
+drifted apart. Since msfp-go's 0.9.0, which has no .NET release of its
+own, msfp-dotnet's minor is one behind: 0.9.0-preview is msfp-go 0.10.0
+(proposal 19), and 0.10.x-preview is msfp-go 0.11.x, patch for patch
+(0.10.2-preview is 0.11.2). Each changelog says what its release matches.
+The library's version is separate from the protocol's: from 0.4.0-preview
+it speaks MSFP version 0, groups included; 0.2.0-preview and before speak
+the same protocol numbered 1, and the two don't talk. 0.8.x-preview
+speaks version 0 as revised by proposals 16 and 17, which doesn't talk
+with 0.7.1-preview and before; from 0.9.0-preview it speaks version 0 as
+revised by proposals 16, 17 and 19 (with MSFP Media), which doesn't talk
+with 0.8.x-preview on every point.
 
 ## Testing
 

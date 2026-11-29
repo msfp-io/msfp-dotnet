@@ -61,6 +61,13 @@ internal static class PeerHandler
                 socket.Dispose();
                 last = e;
             }
+            catch
+            {
+                // Cancelled (the connect's time over, or the call's token):
+                // the socket closed now, not left to the finalizer.
+                socket.Dispose();
+                throw;
+            }
         }
 
         throw last ?? new MsfpException(MsfpError.Unreachable);

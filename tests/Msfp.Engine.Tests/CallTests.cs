@@ -1,3 +1,5 @@
+using Msfp.Protocol;
+
 namespace Msfp.Tests;
 
 /// <summary>This server's calls to its peers: background calls back off, PanelOpen asks peers in state theirs.</summary>
@@ -35,6 +37,34 @@ public sealed class CallTests
         net.Add(b.Host, b.Engine);
         await a.Engine.CheckAsync(bOnA);
         await a.Engine.CheckAsync(bOnA, background: true, CancellationToken.None);
+    }
+
+    // A request cancelled while it waits for the all-gate (the server full)
+    // gives its peer's slot back: the peer's slots are as they were.
+    [Fact]
+    public async Task CancelledWaitForTheServerFreesThePeersSlot()
+    {
+        var l = new CallLimiter(new CallLimits { PeerAtOnce = 2, AllAtOnce = 2, QueueWait = TimeSpan.FromSeconds(30) }.WithDefaults());
+        var x = await l.SlotsAsync("other", CancellationToken.None);
+        var y = await l.SlotsAsync("other", CancellationToken.None);
+        Assert.NotNull(x);
+        Assert.NotNull(y);
+        for (var i = 0; i < 2; i++)
+        {
+            using var cts = new CancellationTokenSource();
+            var waiting = l.SlotsAsync("peer", cts.Token);
+            await Task.Delay(50);
+            Assert.False(waiting.IsCompleted);
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+        }
+
+        x();
+        y();
+        // Both of the peer's slots are free again: two at once go in, at once.
+        using var soon = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        Assert.NotNull(await l.SlotsAsync("peer", soon.Token));
+        Assert.NotNull(await l.SlotsAsync("peer", soon.Token));
     }
 
     [Fact]
@@ -95,5 +125,169 @@ public sealed class CallTests
         Assert.Equal(MsfpError.Unreachable, (await Assert.ThrowsAsync<MsfpException>(() => d.Engine.CheckAsync(onD))).Code);
         last = net.SeenBy(c.Host)[^1];
         Assert.True(last.Status == 404 && last.ResponseSignature is null);
+    }
+
+    // A peer that sends its answer's headers and then trickles the body
+    // runs into the call's time in all, the body included: the call fails
+    // as a timeout, and counts toward backing off.
+    [Fact]
+    public async Task TricklingAnswerTimesOut()
+    {
+        var net = new Network();
+        var cut = new CutAnswers(net);
+        var a = await TestServer.StartAsync(net, "https://a.example.org", transport: cut);
+        var b = await TestServer.StartAsync(net, "https://b.example.org");
+        var (bOnA, _) = await Kit.LinkAsync(a, b);
+        a.Engine.CallTimeout = TimeSpan.FromMilliseconds(300);
+        cut.Mode = CutAnswers.Trickle;
+        var e = await Assert.ThrowsAsync<MsfpException>(() => a.Engine.CheckAsync(bOnA).WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(MsfpError.Unreachable, e.Code);
+        Assert.Equal(ReadFailure.Timeout, e.Failure);
+        Assert.False(e.NoConnection);
+        Assert.Equal(MsfpError.BackingOff,
+            (await Assert.ThrowsAsync<MsfpException>(() => a.Engine.CheckAsync(bOnA, background: true, CancellationToken.None))).Code);
+    }
+
+    // A connection reset in the middle of an answer's body is the
+    // documented MsfpException (Unreachable), not a raw IOException, and
+    // counts toward backing off.
+    [Fact]
+    public async Task AnswerCutOffIsUnreachable()
+    {
+        var net = new Network();
+        var cut = new CutAnswers(net);
+        var a = await TestServer.StartAsync(net, "https://a.example.org", transport: cut);
+        var b = await TestServer.StartAsync(net, "https://b.example.org");
+        var (bOnA, _) = await Kit.LinkAsync(a, b);
+        cut.Mode = CutAnswers.Reset;
+        var e = await Assert.ThrowsAsync<MsfpException>(() => a.Engine.CheckAsync(bOnA));
+        Assert.Equal(MsfpError.Unreachable, e.Code);
+        Assert.False(e.NoConnection);
+        Assert.Equal(MsfpError.BackingOff,
+            (await Assert.ThrowsAsync<MsfpException>(() => a.Engine.CheckAsync(bOnA, background: true, CancellationToken.None))).Code);
+    }
+
+    // Disposing the engine ends the calls under way (here a rotation's
+    // call, held by a trickling answer) with an MsfpException, never an
+    // ObjectDisposedException from a lock or a client the call still holds;
+    // a call after it is refused the same way.
+    [Fact]
+    public async Task DisposeEndsTheCallsUnderWay()
+    {
+        var net = new Network();
+        var cut = new CutAnswers(net);
+        var a = await TestServer.StartAsync(net, "https://a.example.org", transport: cut);
+        var b = await TestServer.StartAsync(net, "https://b.example.org");
+        var (bOnA, _) = await Kit.LinkAsync(a, b);
+        cut.Mode = CutAnswers.Trickle;
+        var rotating = a.Engine.RotateAsync();
+        await cut.Trickling.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        a.Dispose();
+        var e = await Record.ExceptionAsync(() => rotating.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.True(e is null or MsfpException, e?.ToString());
+        Assert.Equal(MsfpError.Unreachable, (await Assert.ThrowsAsync<MsfpException>(() => a.Engine.CheckAsync(bOnA))).Code);
+    }
+
+    // One client per set of pins, in any order; the hourly work lets go of
+    // those for pins no peer has.
+    [Fact]
+    public async Task ClientsForOldPinsGo()
+    {
+        var net = new Network();
+        using var a = await TestServer.StartAsync(net, "https://a.example.org");
+        var old = a.Engine.ClientFor(["pin-b", "pin-a"], false);
+        Assert.Same(old, a.Engine.ClientFor(["pin-a", "pin-b"], false));
+        var none = a.Engine.ClientFor(null, false);
+        var any = a.Engine.ClientFor(null, true);
+        await a.Engine.RunOnceAsync();
+        Assert.NotSame(old, a.Engine.ClientFor(["pin-a", "pin-b"], false));
+        Assert.Same(none, a.Engine.ClientFor([], false));
+        Assert.Same(any, a.Engine.ClientFor(null, true));
+    }
+
+    // Plain http is allowed while an engine opened for it is open, no
+    // longer once it is disposed.
+    [Fact]
+    public async Task PlainHttpEndsWithItsEngine()
+    {
+        var net = new Network();
+        var a = await TestServer.StartAsync(net, "http://a.example.org", with: c => c with { PlainHttpForTests = true });
+        Assert.True(Address.Valid("http://b.example.org"));
+        a.Dispose();
+        a.Dispose();
+        Assert.False(Address.Valid("http://b.example.org"));
+    }
+
+    // The network, with the answers' bodies trickled a byte every 100 ms,
+    // or cut after their first byte, once Mode says so.
+    private sealed class CutAnswers(Network net) : HttpMessageHandler
+    {
+        public const int Whole = 0, Trickle = 1, Reset = 2;
+
+        public volatile int Mode;
+
+        // Set when a first answer is trickled or cut.
+        public readonly TaskCompletionSource Trickling = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var res = await net.RouteAsync(request, ct);
+            if (Mode == Whole)
+            {
+                return res;
+            }
+
+            var body = await res.Content.ReadAsByteArrayAsync(ct);
+            Trickling.TrySetResult();
+            var content = new StreamContent(new Cut(body, Mode));
+            foreach (var h in res.Content.Headers)
+            {
+                content.Headers.TryAddWithoutValidation(h.Key, h.Value);
+            }
+
+            res.Content = content;
+            return res;
+        }
+
+        private sealed class Cut(byte[] body, int mode) : Stream
+        {
+            private int _at;
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+            {
+                if (_at >= body.Length)
+                {
+                    return 0;
+                }
+
+                if (_at > 0)
+                {
+                    if (mode == Reset)
+                    {
+                        throw new IOException("connection reset");
+                    }
+
+                    await Task.Delay(100, ct);
+                }
+
+                buffer.Span[0] = body[_at++];
+                return 1;
+            }
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) =>
+                ReadAsync(buffer.AsMemory(offset, count), ct).AsTask();
+
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        }
     }
 }

@@ -154,7 +154,20 @@ internal sealed class CallLimiter(CallLimits limits)
             return null;
         }
 
-        if (!await Enter(_allGate, ct).ConfigureAwait(false))
+        // The peer's slot is given back whatever ends the wait for the
+        // all-gate: a full queue, the wait's end or the request cancelled.
+        bool all;
+        try
+        {
+            all = await Enter(_allGate, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            peer.Slots.Release();
+            throw;
+        }
+
+        if (!all)
         {
             peer.Slots.Release();
             return null;

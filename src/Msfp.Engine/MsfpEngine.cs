@@ -109,13 +109,19 @@ public sealed partial class MsfpEngine : IDisposable
     private readonly DateTimeOffset _startedAt;
 
     // The client for a call to a peer: any certificate (pair, hello, the
-    // discovery document), or those publicly trusted and the peer's pins.
-    // Made again when the pins change.
+    // discovery document), or those publicly trusted and the peer's pins
+    // (in any order: the same client). A client for pins no peer has any
+    // more is let go by the hourly work (DropOldClientsAsync).
     internal HttpClient ClientFor(IReadOnlyCollection<string>? pins, bool anyCertificate)
     {
-        var key = anyCertificate ? "*" : string.Join(" ", pins ?? []);
+        var key = anyCertificate ? "*" : PinsKey(pins);
         lock (_clients)
         {
+            if (_disposed != 0)
+            {
+                throw new MsfpException(MsfpError.Unreachable, "the engine is closed");
+            }
+
             if (_clients.TryGetValue(key, out var c))
             {
                 return c;
@@ -130,8 +136,42 @@ public sealed partial class MsfpEngine : IDisposable
         }
     }
 
-    /// <summary>A call's time in all (MSFP core section 3).</summary>
-    internal static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(15);
+    // A set of pins as a key of _clients: sorted, ordinally.
+    private static string PinsKey(IEnumerable<string>? pins) =>
+        string.Join(" ", (pins ?? []).Order(StringComparer.Ordinal));
+
+    // Lets go of the clients made for pins no peer has now (a peer's
+    // certificate renewed, a peer gone): the media clients too ("media "
+    // and the pins). They aren't disposed, as a call or a stream may still
+    // be using one: their idle connections close after 90 seconds, and
+    // the collector takes them once nothing uses them.
+    private async Task DropOldClientsAsync(CancellationToken ct)
+    {
+        IReadOnlyList<PeerRecord> peers = [];
+        await _store.ReadAsync(async tx => peers = await tx.PeersAsync().ConfigureAwait(false), ct).ConfigureAwait(false);
+        var used = peers.Select(p => PinsKey(p.Pins)).ToHashSet(StringComparer.Ordinal);
+        used.Add("");
+        lock (_clients)
+        {
+            foreach (var key in _clients.Keys.ToList())
+            {
+                var pins = key.StartsWith("media ", StringComparison.Ordinal) ? key["media ".Length..] : key;
+                if (key != "*" && !used.Contains(PinsKey(pins.Split(' ', StringSplitOptions.RemoveEmptyEntries))))
+                {
+                    _clients.Remove(key);
+                }
+            }
+        }
+    }
+
+    // Whether the engine is disposed (1) or not (0).
+    private int _disposed;
+
+    /// <summary>
+    /// A call's time in all (MSFP core section 3), its answer's body
+    /// included: 15 seconds. Set only by tests, before any call.
+    /// </summary>
+    internal TimeSpan CallTimeout { get; set; } = TimeSpan.FromSeconds(15);
 
     /// <summary>
     /// Opens the engine on its store: on the very first start it makes this
@@ -151,42 +191,56 @@ public sealed partial class MsfpEngine : IDisposable
             "Config.Sealer is required, as the store brings none");
         if (cfg.PlainHttpForTests)
         {
-            Address.AllowPlainHttpForTests(true);
+            PlainHttp(true);
             cfg.Logger!.LogWarning("msfp: plain http pairings are on: for tests only, never for a server in use");
         }
 
-        if (cfg.Address.Length > 0)
+        MsfpEngine engine;
+        try
         {
+            if (cfg.Address.Length > 0)
+            {
+                try
+                {
+                    Address.Check(cfg.Address);
+                }
+                catch (ProtocolException e) when (e.Error == ProtocolError.PlainHttp)
+                {
+                    throw new MsfpException(MsfpError.PlainHttp);
+                }
+                catch (ProtocolException e)
+                {
+                    throw new MsfpException(MsfpError.InvalidAddress, e.Message, e);
+                }
+            }
+
+            if (Uncallables.Valid(cfg.Address))
+            {
+                throw new MsfpException(MsfpError.InvalidAddress,
+                    "the address of a server that can't be called is made by the engine");
+            }
+
             try
             {
-                Address.Check(cfg.Address);
-            }
-            catch (ProtocolException e) when (e.Error == ProtocolError.PlainHttp)
-            {
-                throw new MsfpException(MsfpError.PlainHttp);
+                Discovery.CheckBase(cfg.Prefix + Discovery.DefaultBase);
             }
             catch (ProtocolException e)
             {
-                throw new MsfpException(MsfpError.InvalidAddress, e.Message, e);
+                throw new MsfpException(MsfpError.InvalidAddress, $"Config.Prefix \"{cfg.Prefix}\": {e.Message}", e);
             }
+
+            engine = new MsfpEngine(cfg, sealer) { _configured = cfg.Address };
+        }
+        catch
+        {
+            if (cfg.PlainHttpForTests)
+            {
+                PlainHttp(false);
+            }
+
+            throw;
         }
 
-        if (Uncallables.Valid(cfg.Address))
-        {
-            throw new MsfpException(MsfpError.InvalidAddress,
-                "the address of a server that can't be called is made by the engine");
-        }
-
-        try
-        {
-            Discovery.CheckBase(cfg.Prefix + Discovery.DefaultBase);
-        }
-        catch (ProtocolException e)
-        {
-            throw new MsfpException(MsfpError.InvalidAddress, $"Config.Prefix \"{cfg.Prefix}\": {e.Message}", e);
-        }
-
-        var engine = new MsfpEngine(cfg, sealer) { _configured = cfg.Address };
         try
         {
             await engine.LoadKeysAsync(ct).ConfigureAwait(false);
@@ -202,18 +256,51 @@ public sealed partial class MsfpEngine : IDisposable
         return engine;
     }
 
-    /// <inheritdoc/>
+    // The engines open with MsfpConfig.PlainHttpForTests: plain http is
+    // allowed while one is (Address's switch is process-wide).
+    private static int s_plainHttpEngines;
+    private static readonly object s_plainHttpLock = new();
+
+    // One more engine with plain http (on), or one fewer (off).
+    private static void PlainHttp(bool on)
+    {
+        lock (s_plainHttpLock)
+        {
+            s_plainHttpEngines += on ? 1 : -1;
+            Address.AllowPlainHttpForTests(s_plainHttpEngines > 0);
+        }
+    }
+
+    // How long Dispose waits for the background work, cancelled, to end.
+    internal static readonly TimeSpan DisposeWait = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Stops the engine: its background work and the calls to peers under
+    /// way are cancelled (a call ends with <see cref="MsfpException"/>), the
+    /// background work is waited for, 5 seconds at most, then the clients to
+    /// peers are disposed. A request still being answered ends as it would.
+    /// </summary>
     public void Dispose()
     {
-        try
-        {
-            _closed.Cancel();
-        }
-        catch (ObjectDisposedException)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
+        _closed.Cancel();
+        if (_cfg.PlainHttpForTests)
+        {
+            PlainHttp(false);
+        }
+
+        Task[] pending;
+        lock (_background)
+        {
+            pending = [.. _background];
+        }
+
+        // Background work logs or swallows its own failures: none to see here.
+        Task.WhenAll(pending).Wait(DisposeWait);
         lock (_clients)
         {
             foreach (var c in _clients.Values)
@@ -224,20 +311,10 @@ public sealed partial class MsfpEngine : IDisposable
             _clients.Clear();
         }
 
-        _recordLock.Dispose();
-        _keyAction.Dispose();
-        _ownLock.Dispose();
-        _smallGate.Dispose();
-        _sheetGate.Dispose();
-        lock (_readingLocks)
-        {
-            foreach (var l in _readingLocks.Values)
-            {
-                l.Dispose();
-            }
-        }
-
-        _closed.Dispose();
+        // Neither the semaphores nor _closed are disposed: work still under
+        // way (a relay, a reading, a host's request) releases them or reads
+        // the token after this; with no wait handle asked of them, they hold
+        // nothing to free.
     }
 
     internal DateTimeOffset Now() => _time.GetUtcNow();

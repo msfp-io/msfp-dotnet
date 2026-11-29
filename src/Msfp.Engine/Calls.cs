@@ -19,6 +19,11 @@ internal sealed class ResponseHeaders(HttpResponseMessage res) : IHeaderReader
 
         return [];
     }
+
+    // Whether the answer is in a content coding other than identity (MSFP
+    // core section 3 allows none).
+    public bool Coded() =>
+        GetValues("Content-Encoding").Any(c => !c.Trim().Equals("identity", StringComparison.OrdinalIgnoreCase));
 }
 
 public sealed partial class MsfpEngine
@@ -204,14 +209,24 @@ public sealed partial class MsfpEngine
         var signed = Signing.SignRequest("POST", Address.Host(p.Address), target, body, key, Now(), _random);
         signed.Apply((n, v) => req.Headers.TryAddWithoutValidation(n, v));
         var anyCert = call is CallPair or CallHello;
+
+        // The whole exchange, the answer's body included, within the call's
+        // time (HttpClient's own Timeout ends at the headers), and ended when
+        // the engine is disposed.
+        using var timed = CancellationTokenSource.CreateLinkedTokenSource(ct, _closed.Token);
+        timed.CancelAfter(CallTimeout);
         HttpResponseMessage res;
         try
         {
-            res = await ClientFor(p.Pins, anyCert).SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            res = await ClientFor(p.Pins, anyCert).SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timed.Token).ConfigureAwait(false);
         }
         catch (HttpRequestException e) when (Find<MsfpException>(e) is { } m)
         {
             throw new MsfpException(m.Code, p.Address, m);
+        }
+        catch (ObjectDisposedException e) when (Closed(e) is { } closed)
+        {
+            throw closed;
         }
         catch (HttpRequestException e) when (e.InnerException is System.Security.Authentication.AuthenticationException)
         {
@@ -223,24 +238,42 @@ public sealed partial class MsfpEngine
             // core section 7.5).
             throw new MsfpException(MsfpError.Unreachable, "couldn't connect", e) { NoConnection = true };
         }
-        catch (TaskCanceledException e) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException e) when (!ct.IsCancellationRequested)
         {
-            throw new MsfpException(MsfpError.Unreachable, "timed out", e) { NoConnection = true, Failure = ReadFailure.Timeout };
+            throw Closed(e) ?? new MsfpException(MsfpError.Unreachable, "timed out", e) { NoConnection = true, Failure = ReadFailure.Timeout };
         }
 
         using (res)
         {
             var headers = new ResponseHeaders(res);
             // No content coding (MSFP core section 3): refused like a badly signed answer.
-            if (headers.GetValues("Content-Encoding") is { Count: > 0 } ce &&
-                !ce.All(c => c.Trim().Equals("identity", StringComparison.OrdinalIgnoreCase)))
+            if (headers.Coded())
             {
                 throw new MsfpException(MsfpError.Unreachable, "a coded answer") { Failure = ReadFailure.NotUnderstood };
             }
 
-            var stream = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            var answer = await ReadAtMostAsync(stream, MaxAnswer, ct).ConfigureAwait(false)
-                         ?? throw new MsfpException(MsfpError.Unreachable, "an answer over 4 MiB") { Failure = ReadFailure.NotUnderstood };
+            byte[]? answer;
+            try
+            {
+                var stream = await res.Content.ReadAsStreamAsync(timed.Token).ConfigureAwait(false);
+                answer = await ReadAtMostAsync(stream, MaxAnswer, timed.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException e) when (!ct.IsCancellationRequested)
+            {
+                // Connected, and answering too slowly: a peer that doesn't
+                // answer as one, not a connection that failed.
+                throw Closed(e) ?? new MsfpException(MsfpError.Unreachable, "the answer timed out", e) { Failure = ReadFailure.Timeout };
+            }
+            catch (Exception e) when (e is IOException or HttpRequestException or ObjectDisposedException)
+            {
+                throw Closed(e) ?? new MsfpException(MsfpError.Unreachable, "the answer cut off", e);
+            }
+
+            if (answer is null)
+            {
+                throw new MsfpException(MsfpError.Unreachable, "an answer over 4 MiB") { Failure = ReadFailure.NotUnderstood };
+            }
+
             var status = (int)res.StatusCode;
             string? contentType = null;
             var ctOk = true;
@@ -299,6 +332,10 @@ public sealed partial class MsfpEngine
         }
     }
 
+    // The error of a call ended by Dispose, or null while the engine is open.
+    private MsfpException? Closed(Exception e) =>
+        _closed.IsCancellationRequested ? new MsfpException(MsfpError.Unreachable, "the engine is closed", e) : null;
+
     // A peer's base path, from its discovery document at address (MSFP
     // core section 11); null for the default: for a 404, an answer that isn't a
     // valid document, or none at all. A plain GET with no signature, any
@@ -316,14 +353,14 @@ public sealed partial class MsfpEngine
         }
 
         HttpResponseMessage res;
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct, _closed.Token);
         cts.CancelAfter(CallTimeout);
         try
         {
             res = await ClientFor(null, true).GetAsync(new Uri(address + Discovery.Path), HttpCompletionOption.ResponseHeadersRead, cts.Token)
                 .ConfigureAwait(false);
         }
-        catch (Exception e) when (e is HttpRequestException or MsfpException or TaskCanceledException && !ct.IsCancellationRequested)
+        catch (Exception e) when (e is HttpRequestException or MsfpException or TaskCanceledException or ObjectDisposedException && !ct.IsCancellationRequested)
         {
             return (null, false);
         }
@@ -333,7 +370,7 @@ public sealed partial class MsfpEngine
             try
             {
                 var headers = new ResponseHeaders(res);
-                if ((int)res.StatusCode != 200 || headers.GetValues("Content-Encoding").Any(c => !c.Equals("identity", StringComparison.OrdinalIgnoreCase)) ||
+                if ((int)res.StatusCode != 200 || headers.Coded() ||
                     Signing.MediaType(headers.GetValues("Content-Type").FirstOrDefault()) != "application/json")
                 {
                     return (null, true);

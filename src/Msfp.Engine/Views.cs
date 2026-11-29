@@ -212,13 +212,13 @@ public sealed partial class MsfpEngine
         };
     }
 
-    /// <summary>Every peer, in every state, by name.</summary>
+    /// <summary>Every peer, in every state, by name (ordinally, case ignored: the same order on every machine).</summary>
     public async Task<IReadOnlyList<PeerView>> PeersAsync(CancellationToken ct = default)
     {
         List<PeerView> output = [];
         await _store.ReadAsync(async tx => output = (await tx.PeersAsync().ConfigureAwait(false)).Select(View).ToList(), ct)
             .ConfigureAwait(false);
-        return output.OrderBy(p => p.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(p => p.Id, StringComparer.Ordinal).ToList();
+        return output.OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ThenBy(p => p.Id, StringComparer.Ordinal).ToList();
     }
 
     /// <summary>One peer.</summary>

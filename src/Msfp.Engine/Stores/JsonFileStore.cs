@@ -114,11 +114,14 @@ public sealed partial class JsonFileStore : IStore, ISealerProvider, IDisposable
     /// <param name="ct">Cancels the wait for the transaction.</param>
     public ValueTask<T> UpdateAsync<T>(Func<IStoreTx, ValueTask<T>> fn, CancellationToken ct) => store.UpdateAsync(fn, ct);
 
-    /// <summary>Lets another process open the directory.</summary>
+    /// <summary>
+    /// Lets another process open the directory, once a commit under way is
+    /// written; updates after it are refused.
+    /// </summary>
     public void Dispose()
     {
-        lockFile.Dispose();
         store.Dispose();
+        lockFile.Dispose();
     }
 
     private ISealer MakeSealer()

@@ -126,7 +126,7 @@ public sealed partial class MsfpEngine
             ? await dialer.DialAsync(endpoint, cts.Token).ConfigureAwait(false)
             : await PeerHandler.DialAsync(endpoint, _cfg.AllowLoopback, cts.Token).ConfigureAwait(false);
         X509Certificate2? leaf = null;
-        await using var tls = new SslStream(stream, leaveInnerStreamOpen: false, (_, cert, _, _) =>
+        var tls = new SslStream(stream, leaveInnerStreamOpen: false, (_, cert, _, _) =>
         {
             if (cert is not null)
             {
@@ -135,6 +135,7 @@ public sealed partial class MsfpEngine
 
             return true;
         });
+        await using var closing = tls.ConfigureAwait(false);
         await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
         {
             TargetHost = IPAddress.TryParse(uri.IdnHost, out _) ? "" : uri.IdnHost,

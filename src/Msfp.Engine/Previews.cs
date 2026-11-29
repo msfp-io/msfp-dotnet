@@ -306,7 +306,7 @@ public sealed partial class MsfpEngine
         var cacheKey = string.Join('\n', peer, key, versionId, c.ETag, l.ToString(), n.ToString(CultureInfo.InvariantCulture));
         if (_sheets.Get(cacheKey) is { } kept)
         {
-            return kept;
+            return (byte[])kept.Clone(); // the host's own copy: what it does with it changes no other viewer's
         }
 
         string url;
@@ -337,7 +337,7 @@ public sealed partial class MsfpEngine
             throw new MsfpException(MsfpError.Unreachable, e.Message, e);
         }
 
-        _sheets.Put(cacheKey, again);
+        _sheets.Put(cacheKey, (byte[])again.Clone());
         return again;
     }
 

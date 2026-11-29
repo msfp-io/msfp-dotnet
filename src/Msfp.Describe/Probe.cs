@@ -468,12 +468,13 @@ public sealed class Prober
 
             var over = false;
             var stdout = new MemoryStream();
+            var token = cts.Token; // taken now: the readers may outlive cts by a little
             var read = Task.Run(
                 async () =>
                 {
                     var buf = new byte[65536];
                     int k;
-                    while ((k = await p.StandardOutput.BaseStream.ReadAsync(buf, cts.Token).ConfigureAwait(false)) > 0)
+                    while ((k = await p.StandardOutput.BaseStream.ReadAsync(buf, token).ConfigureAwait(false)) > 0)
                     {
                         if (stdout.Length + k > limit)
                         {
@@ -490,10 +491,10 @@ public sealed class Prober
                 async () =>
                 {
                     var buf = new char[2048];
-                    var got = await p.StandardError.ReadBlockAsync(buf, cts.Token).ConfigureAwait(false);
+                    var got = await p.StandardError.ReadBlockAsync(buf, token).ConfigureAwait(false);
                     var s = new string(buf, 0, got);
                     var rest = new char[4096];
-                    while (await p.StandardError.ReadAsync(rest, cts.Token).ConfigureAwait(false) > 0)
+                    while (await p.StandardError.ReadAsync(rest, token).ConfigureAwait(false) > 0)
                     {
                         // dropped past the first 2,048 characters
                     }
@@ -503,17 +504,28 @@ public sealed class Prober
                 CancellationToken.None);
             try
             {
-                await p.WaitForExitAsync(cts.Token).ConfigureAwait(false);
-                await read.ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
                 try
                 {
-                    p.Kill(true);
+                    await p.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+                    await read.ConfigureAwait(false);
                 }
-                catch (InvalidOperationException)
+                catch (OperationCanceledException)
                 {
+                    try
+                    {
+                        p.Kill(true);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+
+                    if (over)
+                    {
+                        throw new DescribeException(DescribeError.Probe, "ffprobe failed: output past " + limit.ToString(CultureInfo.InvariantCulture) + " bytes");
+                    }
+
+                    ct.ThrowIfCancellationRequested();
+                    throw new DescribeException(DescribeError.Probe, "ffprobe failed: past " + timeout.ToString());
                 }
 
                 if (over)
@@ -521,31 +533,60 @@ public sealed class Prober
                     throw new DescribeException(DescribeError.Probe, "ffprobe failed: output past " + limit.ToString(CultureInfo.InvariantCulture) + " bytes");
                 }
 
-                ct.ThrowIfCancellationRequested();
-                throw new DescribeException(DescribeError.Probe, "ffprobe failed: past " + timeout.ToString());
-            }
-
-            if (over)
-            {
-                throw new DescribeException(DescribeError.Probe, "ffprobe failed: output past " + limit.ToString(CultureInfo.InvariantCulture) + " bytes");
-            }
-
-            if (p.ExitCode != 0)
-            {
-                string msg;
-                try
+                if (p.ExitCode != 0)
                 {
-                    msg = (await err.ConfigureAwait(false)).Trim().Replace(f.ChildPath, "file", StringComparison.Ordinal).Replace(f.Real, "file", StringComparison.Ordinal);
-                }
-                catch (OperationCanceledException)
-                {
-                    msg = "";
+                    string msg;
+                    try
+                    {
+                        msg = (await err.ConfigureAwait(false)).Trim().Replace(f.ChildPath, "file", StringComparison.Ordinal).Replace(f.Real, "file", StringComparison.Ordinal);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        msg = "";
+                    }
+
+                    throw new DescribeException(DescribeError.Probe, "ffprobe failed: exit " + p.ExitCode.ToString(CultureInfo.InvariantCulture) + (msg.Length > 0 ? ": " + msg : ""));
                 }
 
-                throw new DescribeException(DescribeError.Probe, "ffprobe failed: exit " + p.ExitCode.ToString(CultureInfo.InvariantCulture) + (msg.Length > 0 ? ": " + msg : ""));
+                return stdout.ToArray();
             }
+            finally
+            {
+                await EndReadersAsync(p, cts, read, err).ConfigureAwait(false);
+            }
+        }
+    }
 
-            return stdout.ToArray();
+    // Ends the readers of ffprobe's output before the process and cts are
+    // disposed: the process killed if it still runs, the readers cancelled
+    // and waited for (a second at most), their failures seen here rather
+    // than left unobserved.
+    private static async Task EndReadersAsync(Process p, CancellationTokenSource cts, Task read, Task err)
+    {
+        try
+        {
+            if (!p.HasExited)
+            {
+                p.Kill(true);
+            }
+        }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+        }
+
+        await cts.CancelAsync().ConfigureAwait(false);
+        await Task.WhenAny(Task.WhenAll(Quiet(read), Quiet(err)), Task.Delay(TimeSpan.FromSeconds(1))).ConfigureAwait(false);
+
+        static async Task Quiet(Task t)
+        {
+            try
+            {
+                await t.ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // ended by the kill or the cancel: nothing more to tell
+            }
         }
     }
 

@@ -126,6 +126,33 @@ public sealed class JsonFileStoreTests : IDisposable
 
     // Every file is the owner's alone, every directory too; the seal key is
     // made on first use.
+    // Dispose lets the directory go only once an update under way is
+    // written; an update after it is refused.
+    [Fact]
+    public async Task DisposeWaitsForTheUpdate()
+    {
+        var st = JsonFileStore.Open(dir);
+        var inside = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var go = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var update = st.UpdateAsync(async tx =>
+        {
+            inside.SetResult();
+            await go.Task;
+            await tx.PutPeerAsync(new PeerRecord { Id = "p1", Key = B("k"), Name = "one" });
+        }, Ct).AsTask();
+        await inside.Task;
+        var disposing = Task.Run(st.Dispose, Ct);
+        await Task.Delay(100, Ct);
+        Assert.False(disposing.IsCompleted);
+        Assert.Throws<IOException>(() => JsonFileStore.Open(dir)); // still held
+        go.SetResult();
+        await update;
+        await disposing;
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => st.UpdateAsync(_ => ValueTask.CompletedTask, Ct).AsTask());
+        using var again = JsonFileStore.Open(dir);
+        Assert.NotNull(await again.ReadAsync(tx => tx.PeerAsync("p1"), Ct));
+    }
+
     [Fact]
     public async Task Modes()
     {

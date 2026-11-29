@@ -38,20 +38,26 @@ public sealed class GroupState
     /// <summary>The heir's member ID; "" for none.</summary>
     public string Heir { get; private set; } = "";
 
+    private readonly Dictionary<string, GroupMember> _members = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _banned = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _reasons = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, GroupMember> _wasBanned = new(StringComparer.Ordinal);
+    private readonly List<string> _excluded = [];
+
     /// <summary>The members, by member ID.</summary>
-    public Dictionary<string, GroupMember> Members { get; } = new(StringComparer.Ordinal);
+    public IReadOnlyDictionary<string, GroupMember> Members => _members;
 
     /// <summary>The banned, by member ID: the banned event's ID.</summary>
-    public Dictionary<string, string> Banned { get; } = new(StringComparer.Ordinal);
+    public IReadOnlyDictionary<string, string> Banned => _banned;
 
     /// <summary>The bans' reasons, by member ID.</summary>
-    public Dictionary<string, string> Reasons { get; } = new(StringComparer.Ordinal);
+    public IReadOnlyDictionary<string, string> Reasons => _reasons;
 
     /// <summary>A banned server as it was a member, for the panels.</summary>
-    public Dictionary<string, GroupMember> WasBanned { get; } = new(StringComparer.Ordinal);
+    public IReadOnlyDictionary<string, GroupMember> WasBanned => _wasBanned;
 
     /// <summary>The members excluded for equivocation (groups section 3.2).</summary>
-    public List<string> Excluded { get; } = [];
+    public IReadOnlyList<string> Excluded => _excluded;
 
     /// <summary>Whether the group is dissolved.</summary>
     public bool Dissolved { get; private set; }
@@ -387,7 +393,7 @@ public sealed class GroupState
             OwnerSeq = 1;
             Name = Music.CleanText(ev.Name ?? "", PairingCode.MaxGroupName);
             ApplySettings(ev.Settings);
-            Members[ev.Member] = new GroupMember { Id = ev.Member, Key = ev.Member, Joined = ev.Date, JoinedId = id };
+            _members[ev.Member] = new GroupMember { Id = ev.Member, Key = ev.Member, Joined = ev.Date, JoinedId = id };
             _everMember.Add(ev.Member);
             KeepEvent(ev);
             return (GroupVerdict.Counted, "");
@@ -440,7 +446,7 @@ public sealed class GroupState
             {
                 if (!Excluded.Contains(ev.Member))
                 {
-                    Excluded.Add(ev.Member);
+                    _excluded.Add(ev.Member);
                     Remove(ev.Member);
                 }
 
@@ -531,7 +537,7 @@ public sealed class GroupState
 
     private void Remove(string member)
     {
-        Members.Remove(member);
+        _members.Remove(member);
         if (Heir == member)
         {
             Heir = "";
@@ -605,7 +611,7 @@ public sealed class GroupState
                 }
 
                 _everMember.Add(ev.NewMember!);
-                Members[ev.NewMember!] = new GroupMember
+                _members[ev.NewMember!] = new GroupMember
                 {
                     Id = ev.NewMember!, Key = ev.NewMember!, Name = Music.CleanText(ev.Name ?? "", PairingCode.MaxGroupName),
                     InvitedBy = ev.Member, Joined = ev.Date, JoinedId = id,
@@ -719,10 +725,10 @@ public sealed class GroupState
                     return "a reason over 280 code points";
                 }
 
-                Banned[ev.Target!] = id;
-                Reasons[ev.Target!] = Music.CleanText(ev.Reason ?? "", GroupEvents.MaxReason);
+                _banned[ev.Target!] = id;
+                _reasons[ev.Target!] = Music.CleanText(ev.Reason ?? "", GroupEvents.MaxReason);
                 _bannedAt[ev.Target!] = lastSeq;
-                WasBanned[ev.Target!] = Members[ev.Target!] with { };
+                _wasBanned[ev.Target!] = Members[ev.Target!] with { };
                 Remove(ev.Target!);
                 return null;
             }
@@ -737,9 +743,9 @@ public sealed class GroupState
                 {
                     if (ban == ev.Ban)
                     {
-                        Banned.Remove(m);
-                        Reasons.Remove(m);
-                        WasBanned.Remove(m);
+                        _banned.Remove(m);
+                        _reasons.Remove(m);
+                        _wasBanned.Remove(m);
                         return null;
                     }
                 }

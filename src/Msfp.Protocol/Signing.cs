@@ -121,7 +121,7 @@ public static partial class Signing
 
         var mt = value.Split(';', 2)[0].TrimEnd(' ', '\t');
         var slash = mt.IndexOf('/', StringComparison.Ordinal);
-        if (slash < 0 || !IsToken(mt[..slash]) || !IsToken(mt[(slash + 1)..]))
+        if (slash < 0 || !IsHttpToken(mt[..slash]) || !IsHttpToken(mt[(slash + 1)..]))
         {
             throw new ProtocolException(ProtocolError.Signature);
         }
@@ -130,7 +130,7 @@ public static partial class Signing
     }
 
     // A token of RFC 9110 (section 5.6.2): one or more tchar.
-    internal static bool IsToken(string s)
+    internal static bool IsHttpToken(string s)
     {
         if (s.Length == 0)
         {

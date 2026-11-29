@@ -71,6 +71,9 @@ public sealed record MsfpConfig
     /// <summary>
     /// Accepts and makes http pairings, for a host's own tests only (MSFP
     /// core section 3.1); the engine logs a warning at each start with it on.
+    /// The switch is process-wide: while an engine opened with it is open
+    /// (until it is disposed), every engine in the process accepts plain
+    /// http addresses.
     /// </summary>
     public bool PlainHttpForTests { get; init; }
 

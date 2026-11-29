@@ -230,4 +230,28 @@ public sealed class PairingTests
     }
 
     private static async Task<byte[]> PublicOf(TestServer s) => MsfpKey.FromSeed(await SeedOf(s)).Public();
+
+    // The peer list's order is the names' own, case ignored, whatever the
+    // process's culture: not a culture's collation.
+    [Fact]
+    public async Task PeersInOrdinalOrder()
+    {
+        var was = System.Globalization.CultureInfo.CurrentCulture;
+        System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("en-US");
+        try
+        {
+            var net = new Network();
+            var a = await TestServer.StartAsync(net, "https://a.example.org", "A");
+            foreach (var (host, name) in new[] { ("b", "\u00e4lpha"), ("c", "beta"), ("d", "Zed") })
+            {
+                await Kit.LinkAsync(a, await TestServer.StartAsync(net, $"https://{host}.example.org", name));
+            }
+
+            Assert.Equal(["beta", "Zed", "\u00e4lpha"], (await a.Engine.PeersAsync()).Select(p => p.Name));
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = was;
+        }
+    }
 }

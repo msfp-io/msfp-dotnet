@@ -161,6 +161,10 @@ internal sealed class StateStore : IDisposable
 {
     private readonly SemaphoreSlim gate = new(1, 1);
     private State cur;
+    private bool closed;
+
+    // How long Dispose waits for an update under way.
+    internal static readonly TimeSpan CloseWait = TimeSpan.FromSeconds(30);
 
     public StateStore(State state) => cur = state;
 
@@ -188,6 +192,7 @@ internal sealed class StateStore : IDisposable
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(closed, this);
             var tx = new StateTx(cur.Shallow(), readOnly: false);
             try
             {
@@ -224,5 +229,16 @@ internal sealed class StateStore : IDisposable
         return result;
     }
 
-    public void Dispose() => gate.Dispose();
+    // Waits for an update under way to finish its commit (30 seconds at
+    // most); updates after are refused. The gate itself isn't disposed: an
+    // update waiting for it still gets it, and is refused.
+    public void Dispose()
+    {
+        var entered = gate.Wait(CloseWait);
+        closed = true;
+        if (entered)
+        {
+            gate.Release();
+        }
+    }
 }

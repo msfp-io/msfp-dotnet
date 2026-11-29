@@ -338,7 +338,8 @@ public sealed partial class MsfpEngine
     {
         var t = Task.Run(async () =>
         {
-            using var cts = new CancellationTokenSource(4 * CallTimeout);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(_closed.Token);
+            cts.CancelAfter(4 * CallTimeout);
             try
             {
                 await fn(cts.Token).ConfigureAwait(false);

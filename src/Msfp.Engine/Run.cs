@@ -38,17 +38,12 @@ public sealed partial class MsfpEngine
     /// </remarks>
     public async Task RunAsync(CancellationToken ct)
     {
-        CancellationTokenSource linked;
-        try
-        {
-            linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _closed.Token);
-        }
-        catch (ObjectDisposedException)
+        if (_disposed != 0)
         {
             return;
         }
 
-        using var _ = linked;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _closed.Token);
         ct = linked.Token;
         using var timer = new PeriodicTimer(TickEvery);
         DateTimeOffset? hourly = null;
@@ -120,6 +115,7 @@ public sealed partial class MsfpEngine
         await MaintainKeysAsync(ct).ConfigureAwait(false);
         await MaintainAddressesAsync(ct).ConfigureAwait(false);
         await StopLeftoversAsync(ct).ConfigureAwait(false);
+        await DropOldClientsAsync(ct).ConfigureAwait(false);
         try
         {
             await TidyGroupsAsync(ct).ConfigureAwait(false);
