@@ -375,6 +375,45 @@ public sealed class GroupTests
         Assert.Equal((PeerState.Paired, Inbound.No), (onB?.State, onB?.Inbound));
     }
 
+    // An answer N never asked for (it names no request N sent B) is
+    // dropped: no member makes another pair by mail (groups section 4.2).
+    // The real answer, to N's own request, still links them.
+    [Fact]
+    public async Task UnaskedAnswer()
+    {
+        var net = new Network();
+        using var a = await ServerAsync(net, "A");
+        using var b = await ServerAsync(net, "B");
+        using var n = await ServerAsync(net, "N");
+        await n.Engine.SetUncallableAsync(true);
+        var g = await a.Engine.CreateGroupAsync("Family");
+        await JoinGroupAsync(a, b, g.Id);
+        await JoinGroupAsync(a, n, g.Id, b);
+        for (var i = 0; i < 3; i++)
+        {
+            await n.Engine.RunOnceAsync();
+            await n.Engine.SyncGroupsNowAsync(true, CancellationToken.None);
+            await SettleAsync(a, b, n);
+        }
+
+        var gb = await b.Engine.GroupAsync(g.Id);
+        var request = Assert.Single(gb.Requests);
+        await b.Engine.SendMailForTestAsync(g.Id, MemberNamed(gb, "N")!.Id, "answer", "not-a-request-of-N");
+        for (var i = 0; i < 2; i++)
+        {
+            await SettleAsync(a, b, n);
+            await n.Engine.SyncGroupsNowAsync(true, CancellationToken.None);
+        }
+
+        await SettleAsync(a, b, n);
+        Assert.NotEqual(PeerState.Paired, (await PeerNamedAsync(n, "B"))?.State);
+        await b.Engine.AcceptRequestAsync(g.Id, request.Mail);
+        await SettleAsync(a, b, n);
+        await n.Engine.SyncGroupsNowAsync(true, CancellationToken.None);
+        await SettleAsync(a, b, n);
+        Assert.Equal(PeerState.Paired, (await PeerNamedAsync(n, "B"))?.State);
+    }
+
     // Roles: an admin invites, a member can't; the owner gives the group to
     // its heir; an unban lets a server back; a block ends a member's link and
     // those of the members it invited.

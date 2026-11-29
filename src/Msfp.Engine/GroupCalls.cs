@@ -205,11 +205,6 @@ public sealed partial class MsfpEngine
                     throw new MsfpException(MsfpError.NotFound);
                 }
 
-                if (m.Kind != "request")
-                {
-                    return;
-                }
-
                 if (!s.Members.TryGetValue(m.From, out var from) || Base64UrlText.Decode(from.Key, 32) is not { } key)
                 {
                     throw new MsfpException(MsfpError.NotFound);
@@ -218,6 +213,25 @@ public sealed partial class MsfpEngine
                 if (await tx.ForgottenAsync(SHA256.HashData(key)).ConfigureAwait(false) is { Blocked: true } || g.Refused?.Contains(m.From) == true)
                 {
                     throw new MsfpException(MsfpError.NotFound); // blocked or refused: dropped (MSFP core section 7.4)
+                }
+
+                if (m.Kind == "answer")
+                {
+                    // Only an answer to a request this server sent that
+                    // member, not expired (groups section 4.2): no member
+                    // makes it pair by an answer it never asked for.
+                    var now = Now();
+                    if (string.IsNullOrEmpty(m.Answers) || g.Sent?.Any(x => x.Id == m.Answers && x.To == m.From && x.Kind == "request" && x.Expires > now) != true)
+                    {
+                        throw new MsfpException(MsfpError.NotFound);
+                    }
+
+                    return;
+                }
+
+                if (m.Kind != "request")
+                {
+                    return;
                 }
 
                 if (await tx.PeerByKeyAsync(key).ConfigureAwait(false) is { } p)
