@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.10.2-preview (2026-11-29): groups: events and answers only from their own member
 
 ### Security
 - Groups: an event is kept only when its `signer` is one of its
