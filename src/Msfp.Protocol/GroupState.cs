@@ -14,6 +14,8 @@ public sealed class GroupState
     private const int MaxRounds = 8;
 
     private readonly Dictionary<string, long> _seq = new(StringComparer.Ordinal); // member -> last replayed seq
+    private readonly Dictionary<string, long> _dates = new(StringComparer.Ordinal); // member -> the date of its event at that seq
+    private readonly Dictionary<string, long> _banCut = new(StringComparer.Ordinal); // the bans' cuts this replay started with
     private readonly List<(long OwnerSeq, string Target, bool On)> _adminLog = [];
     private readonly Dictionary<string, long> _removedAt = new(StringComparer.Ordinal); // admin -> the last seq that counts
     private readonly Dictionary<string, long> _bannedAt = new(StringComparer.Ordinal);  // banned -> the last seq that counts
@@ -70,6 +72,57 @@ public sealed class GroupState
 
     /// <summary>A member's last replayed seq (0 for none).</summary>
     public long Seq(string member) => _seq.GetValueOrDefault(member);
+
+    /// <summary>
+    /// The date of a member's event at its last replayed seq: its next event
+    /// is dated no earlier (groups section 3.5, dates follow seqs).
+    /// </summary>
+    public long LastDate(string member) => _dates.GetValueOrDefault(member);
+
+    /// <summary>
+    /// The member ID a key is one of the keys of (its member ID, its current
+    /// key, or a key a counted rotated moved it to), among the members, the
+    /// banned and the excluded; "" for none (groups section 3.3).
+    /// </summary>
+    public string MemberByKey(string key)
+    {
+        if (string.IsNullOrEmpty(key))
+        {
+            return "";
+        }
+
+        bool Known(string id) => Members.ContainsKey(id) || Banned.ContainsKey(id) || Excluded.Contains(id);
+        if (Known(key))
+        {
+            return key;
+        }
+
+        foreach (var (id, m) in Members)
+        {
+            if (m.Key == key)
+            {
+                return id;
+            }
+        }
+
+        foreach (var (id, m) in WasBanned)
+        {
+            if (m.Key == key)
+            {
+                return id;
+            }
+        }
+
+        foreach (var (id, ks) in _keys)
+        {
+            if (Known(id) && ks.Exists(f => f.Key == key))
+            {
+                return id;
+            }
+        }
+
+        return "";
+    }
 
     /// <summary>
     /// A member's highest seq kept, counted or not: the member signs its
@@ -140,14 +193,23 @@ public sealed class GroupState
         private static bool Same<T>(Dictionary<string, T> a, Dictionary<string, T> b) =>
             a.Count == b.Count && a.All(kv => b.TryGetValue(kv.Key, out var v) && EqualityComparer<T>.Default.Equals(v, kv.Value));
 
+        // The counted bans' cuts by the ban's ID, and the bans a counted
+        // unbanned lifts, which make none (section 3.5, item 3): Banned
+        // once Close runs.
+        private readonly Dictionary<string, (string Target, long LastSeq)> _bans = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _lifted = new(StringComparer.Ordinal);
+
         // The cut a counted event makes, after it was replayed on s; with
         // two on one member, the lower lastSeq holds.
-        public void Add(GroupEvent ev, GroupState s)
+        public void Add(GroupEvent ev, string id, GroupState s)
         {
             switch (ev.Type)
             {
                 case GroupEvents.Banned:
-                    Lower(Banned, ev.Target!, ev.LastSeq!.Value);
+                    _bans[id] = (ev.Target!, ev.LastSeq!.Value);
+                    break;
+                case GroupEvents.Unbanned when ev.Ban is { } ban:
+                    _lifted.Add(ban);
                     break;
                 case GroupEvents.Admin when ev.On == false && ev.LastSeq is { } last:
                     Lower(Removed, ev.Target!, last);
@@ -155,6 +217,18 @@ public sealed class GroupState
                 case GroupEvents.Revoked:
                     Revoked[ev.Member] = s._revoked[ev.Member];
                     break;
+            }
+        }
+
+        // The bans' cuts, but those of the bans lifted.
+        public void Close()
+        {
+            foreach (var (id, b) in _bans)
+            {
+                if (!_lifted.Contains(id))
+                {
+                    Lower(Banned, b.Target, b.LastSeq);
+                }
             }
         }
 
@@ -287,6 +361,7 @@ public sealed class GroupState
         foreach (var (m, seq) in cuts.Banned)
         {
             s._bannedAt[m] = seq;
+            s._banCut[m] = seq;
         }
 
         foreach (var (m, seq) in cuts.Removed)
@@ -322,7 +397,7 @@ public sealed class GroupState
                 results[k.Id] = new GroupEventResult(k.Event, r.Verdict, r.Reason);
                 if (r.Verdict == GroupVerdict.Counted)
                 {
-                    next.Add(k.Event, s);
+                    next.Add(k.Event, k.Id, s);
                 }
 
                 break; // again from the lowest ID
@@ -340,6 +415,7 @@ public sealed class GroupState
             }
         }
 
+        next.Close();
         foreach (var k in events)
         {
             if (!k.Done)
@@ -515,6 +591,13 @@ public sealed class GroupState
             return null;
         }
 
+        // Dates follow seqs (section 3.5): an event dated before its member's
+        // event at seq - 1 never counts.
+        if (ev.Date < _dates.GetValueOrDefault(ev.Member))
+        {
+            return Refuse("dated before its member's previous event");
+        }
+
         var admin = !owner && asOf > 0 && asOf <= OwnerSeq && AdminAsOf(ev.Member, asOf);
         if (ApplyType(ev, id, owner, admin) is { } why)
         {
@@ -533,7 +616,11 @@ public sealed class GroupState
     private static bool IsOwnerEvent(string type) =>
         type is not (GroupEvents.Profile or GroupEvents.Rotated or GroupEvents.Revoked or GroupEvents.Left);
 
-    private void KeepEvent(GroupEvent ev) => _seq[ev.Member] = ev.Seq;
+    private void KeepEvent(GroupEvent ev)
+    {
+        _seq[ev.Member] = ev.Seq;
+        _dates[ev.Member] = ev.Date;
+    }
 
     private void Remove(string member)
     {
@@ -593,12 +680,21 @@ public sealed class GroupState
                     return "newMember isn't a key";
                 }
 
-                if (Banned.ContainsKey(ev.NewMember!) || Excluded.Contains(ev.NewMember!))
+                // Under any of its keys (section 3.3): a banned member that
+                // rotated isn't let back in by its new key, nor a member
+                // named twice.
+                var who = MemberByKey(ev.NewMember!);
+                if (who.Length == 0)
+                {
+                    who = ev.NewMember!;
+                }
+
+                if (Banned.ContainsKey(who) || Excluded.Contains(who))
                 {
                     return "the newcomer is banned, or excluded";
                 }
 
-                if (Member(ev.NewMember))
+                if (Member(who))
                 {
                     return "the newcomer is a member already";
                 }
@@ -746,6 +842,17 @@ public sealed class GroupState
                         _banned.Remove(m);
                         _reasons.Remove(m);
                         _wasBanned.Remove(m);
+                        // Its cut is lifted too (section 3.5): the member's
+                        // later events count once a joined names it again.
+                        if (_banCut.TryGetValue(m, out var cut))
+                        {
+                            _bannedAt[m] = cut;
+                        }
+                        else
+                        {
+                            _bannedAt.Remove(m);
+                        }
+
                         return null;
                     }
                 }

@@ -224,6 +224,9 @@ public sealed partial class MsfpEngine
             q.WasPaired = true;
             q.Paired = NowSecond();
             p = q;
+            // The operator's yes lifts a block its code's use left in place
+            // (MSFP core section 7.4).
+            await tx.UnforgetAsync(SHA256.HashData(q.Key)).ConfigureAwait(false);
             await tx.PutPeerAsync(q).ConfigureAwait(false);
         }, ct).ConfigureAwait(false);
         _log.LogInformation("msfp: paired: {Peer} {Name}", p!.Id, p.Name);
@@ -304,7 +307,13 @@ public sealed partial class MsfpEngine
     {
         foreach (var k in HistoryKeys(p))
         {
-            await tx.ForgetAsync(new ForgottenKey { KeyHash = SHA256.HashData(k), At = now, Revoked = byReplacement, Blocked = blocked }).ConfigureAwait(false);
+            // A key blocked before stays blocked: refusing a server that used
+            // a code doesn't lift its block (MSFP core section 7.4).
+            var was = await tx.ForgottenAsync(SHA256.HashData(k)).ConfigureAwait(false);
+            await tx.ForgetAsync(new ForgottenKey
+            {
+                KeyHash = SHA256.HashData(k), At = now, Revoked = byReplacement, Blocked = blocked || was is { Blocked: true },
+            }).ConfigureAwait(false);
         }
 
         await tx.DeletePeerAsync(p.Id).ConfigureAwait(false);

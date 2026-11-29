@@ -22,20 +22,23 @@ public sealed partial class MsfpEngine
     // ---- receiving events and mail ------------------------------------------
 
     // Keeps what a member passed on: events (in any order, counted or not:
-    // the state is their replay) and mail; what was new is passed on to the
-    // others, but from.
-    internal async Task ReceiveAsync(string id, IReadOnlyList<GroupEnvelope> events, IReadOnlyList<GroupEnvelope> mail, string from, CancellationToken ct)
+    // the state is their replay) and mail, within the caps of groups
+    // sections 3.2 and 5; what was new is passed on to the others, but from.
+    // Gives how many events the caps left out.
+    internal async Task<int> ReceiveAsync(string id, IReadOnlyList<GroupEnvelope> events, IReadOnlyList<GroupEnvelope> mail, string from, CancellationToken ct)
     {
         var newEvents = new List<StoredEvent>();
         var newMail = new List<StoredMail>();
         var effects = new List<Action>();
         var told = new List<MsfpEvent>();
+        var dropped = 0;
         await _store.UpdateAsync(async tx =>
         {
             newEvents.Clear();
             newMail.Clear();
             effects.Clear();
             told.Clear();
+            dropped = 0;
             var types = new List<string>();
             var g = await GroupOfAsync(tx, id).ConfigureAwait(false);
             var wasMember = StateOf(g).Members.ContainsKey(g.Me);
@@ -43,56 +46,124 @@ public sealed partial class MsfpEngine
 
             // Every event that passes section 3.2's checks is kept and
             // passed on, counted or not: the state is what they all give,
-            // whatever order they came in (groups section 3.5).
-            var all = KeptEvents(g).ToList();
-            var known = all.Select(StoredId).ToHashSet(StringComparer.Ordinal);
-            var added = new List<StoredEvent>();
+            // whatever order they came in (groups section 3.5). The caps of
+            // section 3.2 count those kept first, then the new ones by member
+            // and seq.
+            var kept = KeptEvents(g).ToList();
+            var known = kept.Select(StoredId).ToHashSet(StringComparer.Ordinal);
+            var fresh = new List<(StoredEvent Event, EventHead Head)>();
             foreach (var e in events)
             {
-                if (GroupEvents.Check(e, id, now) is { Kept: true } c && known.Add(c.Id))
+                if (GroupEvents.Check(e, id, now) is { Kept: true, Event: { } ev } c && known.Add(c.Id))
                 {
-                    added.Add(new StoredEvent { Event = e.Event, Signature = e.Signature, Received = now });
+                    fresh.Add((new StoredEvent { Event = e.Event, Signature = e.Signature, Received = now }, new EventHead(ev.Member, ev.Type, ev.Seq, ev.Date)));
                 }
             }
 
-            all.AddRange(added);
-            var (s, results) = GroupState.Compute(id, all.Select(Envelope));
-            GroupVerdict? VerdictOf(StoredEvent e) => results.GetValueOrDefault(StoredId(e))?.Verdict;
+            fresh = [.. fresh.OrderBy(f => f.Head, Comparer<EventHead>.Create(ByMemberSeq))];
 
-            // Dropped: events not their member's, and those that waited
-            // too long for what they need.
-            g.Events = all.Where(e => VerdictOf(e) != GroupVerdict.Forged &&
-                !(VerdictOf(e) == GroupVerdict.Pending && now - e.Received >= GroupEvents.HeldFor)).ToList();
-            g.Held = null;
-            foreach (var e in added)
+            // The caps count events of their member's: forged ones, which the
+            // state sets aside, count for nobody.
+            var (s, results) = Compute(id, kept.Concat(fresh.Select(f => f.Event)).Select(Envelope));
+            var counts = new EventCounts(kept);
+            var added = new List<StoredEvent>();
+            foreach (var (e, head) in fresh)
             {
-                var r = results.GetValueOrDefault(StoredId(e));
-                if (r?.Verdict == GroupVerdict.Forged)
+                if (results.GetValueOrDefault(StoredId(e))?.Verdict == GroupVerdict.Forged)
                 {
                     continue;
                 }
 
+                if (!counts.Room(head))
+                {
+                    dropped++;
+                    continue;
+                }
+
+                counts.Add(head);
+                added.Add(e);
+            }
+
+            if (dropped > 0)
+            {
+                (s, results) = Compute(id, kept.Concat(added).Select(Envelope));
+            }
+
+            // Dropped: events not their member's, those that waited too long
+            // for what they need, and events not ready past so many per member
+            // and per group, those kept before first (section 3.2).
+            var isNew = added.Select(StoredId).ToHashSet(StringComparer.Ordinal);
+            var pending = 0;
+            var pendingOf = new Dictionary<string, int>(StringComparer.Ordinal);
+            g.Events = [];
+            g.Held = null;
+            foreach (var e in kept.Concat(added))
+            {
+                var eid = StoredId(e);
+                var r = results.GetValueOrDefault(eid);
+                if (r?.Verdict == GroupVerdict.Forged)
+                {
+                    isNew.Remove(eid);
+                    continue;
+                }
+
+                if (r?.Verdict == GroupVerdict.Pending)
+                {
+                    if (now - e.Received >= GroupEvents.HeldFor)
+                    {
+                        continue;
+                    }
+
+                    if (isNew.Contains(eid) && (pending >= MaxGroupPending || pendingOf.GetValueOrDefault(r.Event.Member) >= MaxMemberPending))
+                    {
+                        // A later sync brings it again.
+                        isNew.Remove(eid);
+                        dropped++;
+                        continue;
+                    }
+
+                    pending++;
+                    pendingOf[r.Event.Member] = pendingOf.GetValueOrDefault(r.Event.Member) + 1;
+                }
+
+                g.Events.Add(e);
+            }
+
+            foreach (var e in added)
+            {
+                var eid = StoredId(e);
+                if (!isNew.Contains(eid))
+                {
+                    continue;
+                }
+
+                var r = results.GetValueOrDefault(eid);
                 newEvents.Add(e);
                 if (r?.Verdict == GroupVerdict.Counted && !types.Contains(r.Event.Type))
                 {
                     types.Add(r.Event.Type);
                 }
             }
+
+            var senders = MailSenders(g.Mail ?? []);
             foreach (var env in mail)
             {
-                if (KeepMail(g, s, env) is { } m)
+                if (KeepMail(g, s, env, senders) is { } m)
                 {
                     newMail.Add(m);
                 }
             }
 
-            if (g.Mail is { } kept)
+            TidyMail(g, s, now);
+            newMail.RemoveAll(m => g.Mail?.Exists(k => k.Id == m.Id) != true);
+            foreach (var m in newMail)
             {
-                kept.RemoveAll(m => m.Expires < now.ToUnixTimeSeconds());
-                if (kept.Count > MaxKeptMail)
+                if (MailTo(g, s, m) is { } mine)
                 {
-                    // The soonest to expire go first (groups section 5).
-                    g.Mail = kept.OrderByDescending(m => m.Expires).Take(MaxKeptMail).ToList();
+                    // Handled once (section 5): if it comes back, it isn't
+                    // kept again.
+                    (g.Handled ??= []).Add(new MailMark { Id = mine.Id, Expires = m.Expires });
+                    effects.Add(() => Background(c => GotMailAsync(id, mine, c)));
                 }
             }
 
@@ -110,30 +181,28 @@ public sealed partial class MsfpEngine
                 // requests (groups section 4, steps 5 and 6).
                 effects.Add(() => Background(c => JoinedAsync(id, c)));
             }
-
-            foreach (var m in newMail)
-            {
-                if (MailTo(g, s, m) is { } mine)
-                {
-                    effects.Add(() => Background(c => GotMailAsync(id, mine, c)));
-                }
-            }
         }, ct).ConfigureAwait(false);
         Notify([.. told]);
+        // Passed on before anything else is done with it (section 6): who
+        // to, before a ban or a dissolution drops the group here.
+        if (newEvents.Count > 0 || newMail.Count > 0)
+        {
+            await PushSoonAsync(id, newEvents, newMail, from, ct).ConfigureAwait(false);
+        }
+
         foreach (var f in effects)
         {
             f();
         }
 
-        if (newEvents.Count > 0 || newMail.Count > 0)
-        {
-            await PushSoonAsync(id, newEvents, newMail, from, ct).ConfigureAwait(false);
-        }
+        return dropped;
     }
 
     // Checks a mail and keeps it when it is new (groups section 5): from a
-    // member, to a member, signed by the sender's current key, not expired.
-    private StoredMail? KeepMail(GroupRecord g, GroupState s, GroupEnvelope env)
+    // member, to a member, signed by the sender's current key, not expired,
+    // not handled before, and its sender has room; senders counts the mail
+    // kept per sender.
+    private StoredMail? KeepMail(GroupRecord g, GroupState s, GroupEnvelope env, Dictionary<string, int> senders)
     {
         if (GroupEvents.PeekMail(env) is not { } head)
         {
@@ -148,20 +217,31 @@ public sealed partial class MsfpEngine
             return null;
         }
 
-        if (g.Mail?.Any(m => m.Id == head.Id) == true)
+        if (g.Mail?.Any(m => m.Id == head.Id) == true || HasMark(g.Handled, head.Id))
         {
             return null;
         }
 
+        if (senders.GetValueOrDefault(head.From) >= MaxMailFrom(s))
+        {
+            _log.LogDebug("msfp: a mail refused: its sender has its share kept: {From}", head.From);
+            return null;
+        }
+
         if (Base64UrlText.Decode(from.Key, 32) is not { } key || GroupEvents.ReadMail(env, key) is not { } m ||
-            m.Group != g.Id || !s.Members.ContainsKey(m.To))
+            m.Group != g.Id || m.From != head.From || !s.Members.ContainsKey(m.To))
         {
             _log.LogDebug("msfp: a mail refused");
             return null;
         }
 
-        var sm = new StoredMail { Id = m.Id, Mail = env.Mail, Signature = env.Signature, Expires = m.Expires };
+        // Carried 30 days at most from now, whatever it says (section 5).
+        var sm = new StoredMail
+        {
+            Id = m.Id, Mail = env.Mail, Signature = env.Signature, Expires = Math.Min(m.Expires, (now + GroupEvents.MailLifetime).ToUnixTimeSeconds()),
+        };
         (g.Mail ??= []).Add(sm);
+        senders[m.From] = senders.GetValueOrDefault(m.From) + 1;
         return sm;
     }
 
@@ -236,9 +316,11 @@ public sealed partial class MsfpEngine
 
                 if (await tx.PeerByKeyAsync(key).ConfigureAwait(false) is { } p)
                 {
-                    if (p.Groups?.Contains(id) != true)
+                    // Already linked (paired, not suspended): the group is
+                    // one more source. In any other state, dropped: it may
+                    // come again once that is settled (section 4.1).
+                    if (p.State == PeerState.Paired && p.Suspended is null && p.Groups?.Contains(id) != true)
                     {
-                        // Already linked: the group is one more source.
                         (p.Groups ??= []).Add(id);
                         await tx.PutPeerAsync(p).ConfigureAwait(false);
                         await RefreshLinksAsync(tx).ConfigureAwait(false);
@@ -534,7 +616,7 @@ public sealed partial class MsfpEngine
                 throw new MsfpException(MsfpError.Unreachable, e.Message, e);
             }
 
-            await ReceiveAsync(id, events, mail, p.Id, ct).ConfigureAwait(false);
+            var dropped = await ReceiveAsync(id, events, mail, p.Id, ct).ConfigureAwait(false);
             // What it lacks: pushed back.
             var pushEvents = kept.Where(e => Head(e) is var (member, seq) && seq > theirs.GetValueOrDefault(member)).Take(MaxSyncEvents).ToList();
             if (pushEvents.Count > 0 && p.Inbound == Inbound.Yes)
@@ -550,7 +632,9 @@ public sealed partial class MsfpEngine
             }
 
             await UpdateGroupAsync(id, g => g.Synced = Now(), ct).ConfigureAwait(false);
-            if (!more)
+            // Events the caps left out for now (not ready yet) come with the
+            // next call, once what they wait for is kept (section 3.2).
+            if (!more && (dropped == 0 || events.Count == dropped))
             {
                 return;
             }
@@ -608,24 +692,12 @@ public sealed partial class MsfpEngine
             return Answer.Refuse(ProblemType.NotFound);
         }
 
-        var events = new List<StoredEvent>();
-        var more = false;
-        foreach (var e in g.Events)
-        {
-            var (member, seq) = Head(e);
-            if (seq <= have.GetValueOrDefault(member))
-            {
-                continue;
-            }
-
-            if (events.Count == MaxSyncEvents)
-            {
-                more = true;
-                break;
-            }
-
-            events.Add(e);
-        }
+        // What the caller lacks, by member then seq, before the cap
+        // (section 8.1): the cap never leaves a gap in a member's events.
+        var lacks = g.Events.Select(e => (Event: e, Head: HeadOf(e))).Where(x => x.Head.Seq > have.GetValueOrDefault(x.Head.Member))
+            .OrderBy(x => x.Head, Comparer<EventHead>.Create(ByMemberSeq)).ToList();
+        var more = lacks.Count > MaxSyncEvents;
+        var events = lacks.Take(MaxSyncEvents).Select(x => x.Event).ToList();
 
         var now = Now().ToUnixTimeSeconds();
         var lacking = (g.Mail ?? []).Where(m => !mail.Contains(m.Id) && m.Expires > now).ToList();
@@ -726,8 +798,16 @@ public sealed partial class MsfpEngine
 
         // No name either way: each side knows the other's from its profile
         // (groups section 8.3).
-        await LinkThroughAsync(id, key, address, await MemberNameAsync(id, member, ct).ConfigureAwait(false), commitment, inbound, [], ct)
-            .ConfigureAwait(false);
+        try
+        {
+            await LinkThroughAsync(id, key, address, await MemberNameAsync(id, member, ct).ConfigureAwait(false), commitment, inbound, [], ct)
+                .ConfigureAwait(false);
+        }
+        catch (MsfpException e) when (e.Code == MsfpError.NotPaired)
+        {
+            return PairRefused(req);
+        }
+
         return Answer.Ok(JsonOut.Object(o => o.Bytes("nextCommitment", OurKeys().Commitment).Bool("inbound", !SaysUncallable())));
     }
 
@@ -739,41 +819,41 @@ public sealed partial class MsfpEngine
         await _store.UpdateAsync(async tx =>
         {
             var g = await GroupOfAsync(tx, id).ConfigureAwait(false);
-            if (g.Used?.Contains(mailId) == true)
+            var now = Now();
+            if (g.Used?.Contains(mailId) == true || HasMark(g.Spent, mailId))
             {
                 throw new MailUsedException();
             }
 
             var k = Base64UrlText.Encode(key);
-            member = StateOf(g).Members.Values.FirstOrDefault(m => m.Key == k)?.Id ?? throw new MsfpException(MsfpError.NotMember);
+            var s = StateOf(g);
+            member = s.Members.Values.FirstOrDefault(m => m.Key == k)?.Id ?? throw new MsfpException(MsfpError.NotMember);
             if (await tx.ForgottenAsync(SHA256.HashData(key)).ConfigureAwait(false) is { Blocked: true })
             {
                 throw new MsfpException(MsfpError.NotFound); // blocked: kept away from groups (MSFP core section 7.4)
             }
 
-            var sent = g.Sent?.FirstOrDefault(x => x.Id == mailId && x.To == member) ?? throw new MsfpException(MsfpError.NotFound);
+            // A link that exists only gains the group when it is paired and
+            // not suspended (section 4.1).
+            if (await tx.PeerByKeyAsync(key).ConfigureAwait(false) is { } p && (p.State != PeerState.Paired || p.Suspended is not null))
+            {
+                throw new MsfpException(MsfpError.NotFound);
+            }
+
+            // Sent to that member, and not expired (section 8.3).
+            var sent = g.Sent?.FirstOrDefault(x => x.Id == mailId && x.To == member && x.Expires > now) ?? throw new MsfpException(MsfpError.NotFound);
             g.Sent!.Remove(sent);
-            (g.Used ??= []).Add(mailId);
+            (g.Spent ??= []).Add(new MailMark { Id = mailId, Expires = sent.Expires.ToUnixTimeSeconds() });
+            TidyMail(g, s, now);
             await GroupsOf(tx).PutGroupAsync(g).ConfigureAwait(false);
         }, ct).ConfigureAwait(false);
         return member;
     }
 
     // Whether key is the current key of a member of one of this server's
-    // groups, not banned (groups section 8: who is heard on group-pair).
-    private async ValueTask<bool> GroupMemberAsync(byte[] key, CancellationToken ct)
-    {
-        var k = Base64UrlText.Encode(key);
-        var found = false;
-        await _store.ReadAsync(async tx =>
-        {
-            if (tx is IGroupsTx gt)
-            {
-                found = (await gt.GroupsAsync().ConfigureAwait(false)).Any(g => StateOf(g).Members.Values.Any(m => m.Key == k));
-            }
-        }, ct).ConfigureAwait(false);
-        return found;
-    }
+    // groups, not banned (groups section 8: who is heard on group-pair): a
+    // lookup in the members' keys, never a replay.
+    private ValueTask<bool> GroupMemberAsync(byte[] key, CancellationToken ct) => MemberKeyAsync(Base64UrlText.Encode(key), ct);
 
     // Makes (or adds the group to) the link with a member, paired at once
     // (groups section 4.2), and says hello to it.
@@ -784,6 +864,13 @@ public sealed partial class MsfpEngine
         await _store.UpdateAsync(async tx =>
         {
             var p = await tx.PeerByKeyAsync(key).ConfigureAwait(false);
+            if (p is not null && (p.State != PeerState.Paired || p.Suspended is not null))
+            {
+                // A pairing waiting for an operator, or suspended: it doesn't
+                // gain the group (section 4.1).
+                throw new MsfpException(MsfpError.NotPaired);
+            }
+
             if (p is null)
             {
                 // Linked again: an ended key comes off the forgotten list
@@ -832,6 +919,13 @@ public sealed partial class MsfpEngine
         var key = await WithStateAsync(id, (_, s) =>
             s.Members.TryGetValue(member, out var m) && Base64UrlText.Decode(m.Key, 32) is { } k ? k : throw new MsfpException(MsfpError.NotMember), ct)
             .ConfigureAwait(false);
+        PeerRecord? known = null;
+        await _store.ReadAsync(async tx => known = await tx.PeerByKeyAsync(key).ConfigureAwait(false), ct).ConfigureAwait(false);
+        if (known is not null && (known.State != PeerState.Paired || known.Suspended is not null))
+        {
+            throw new MsfpException(MsfpError.NotPaired); // settled first (section 4.1)
+        }
+
         var body = JsonOut.Object(o => o.String("group", id).String("answers", mailId).String("address", Named())
             .Bytes("nextCommitment", OurKeys().Commitment).Bool("inbound", !SaysUncallable()));
         var tmp = new PeerRecord { Key = key, Address = address, Inbound = Inbound.Yes, Pins = [.. pins] };
@@ -1184,7 +1278,11 @@ public sealed partial class MsfpEngine
                 // group (section 2), if it can be called: it learns of the yes
                 // from this server's push.
                 var member = s.Members.Values.Any(m => IsMember(m, peer)) && (peer.Groups?.Contains(g.Id) == true || peer.Inbound != Inbound.Yes);
-                if (s.Banned.ContainsKey(Base64UrlText.Encode(peer.Key)) || member || g.Joins?.Any(j => j.Peer == peer.Id) == true)
+                // Banned under any of its keys (section 3.3): one that rotated
+                // since is still banned.
+                var banned = s.Banned.ContainsKey(Base64UrlText.Encode(peer.Key)) ||
+                    HistoryKeys(peer).Any(k => s.MemberByKey(Base64UrlText.Encode(k)) is { Length: > 0 } who && s.Banned.ContainsKey(who));
+                if (banned || member || g.Joins?.Any(j => j.Peer == peer.Id) == true)
                 {
                     throw new MsfpException(MsfpError.AlreadyMember);
                 }

@@ -478,9 +478,17 @@ public sealed record GroupRecord
     [JsonPropertyName("sent"), OmitEmpty]
     public List<SentMail>? Sent { get; set; }
 
-    /// <summary>The mail IDs a group-pair used.</summary>
+    /// <summary>The mail IDs a group-pair used, as a former version kept them, without their expiry: read as <see cref="Spent"/>.</summary>
     [JsonPropertyName("used"), OmitEmpty]
     public List<string>? Used { get; set; }
+
+    /// <summary>The mail IDs a group-pair used, until they would have expired (MSFP groups section 8.3).</summary>
+    [JsonPropertyName("spent"), OmitEmpty]
+    public List<MailMark>? Spent { get; set; }
+
+    /// <summary>The mails to this server it handled, until they expire: one that comes back isn't kept again (MSFP groups section 5).</summary>
+    [JsonPropertyName("handled"), OmitEmpty]
+    public List<MailMark>? Handled { get; set; }
 
     /// <summary>When the list was last read from a member.</summary>
     [JsonPropertyName("synced"), OmitEmpty]
@@ -577,6 +585,18 @@ public sealed record GroupRequest
     /// <summary>When it arrived.</summary>
     [JsonPropertyName("received")]
     public DateTimeOffset Received { get; set; }
+}
+
+/// <summary>A mail's ID remembered until it expires.</summary>
+public sealed record MailMark
+{
+    /// <summary>The mail's ID.</summary>
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = "";
+
+    /// <summary>When it expires, Unix seconds.</summary>
+    [JsonPropertyName("expires")]
+    public long Expires { get; set; }
 }
 
 /// <summary>A request or an answer this server sent, waiting for the group-pair it leads to.</summary>
