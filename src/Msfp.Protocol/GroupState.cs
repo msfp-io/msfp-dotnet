@@ -197,9 +197,16 @@ public sealed class GroupState
 
         events.Sort((a, b) => string.CompareOrdinal(a.Id, b.Id));
 
+        // Only events signed with one of their member's keys are kept
+        // (section 3.2, item 4): the others are forged, set aside before
+        // the cap, the replay and the members' highest seq, ready or not.
+        var keys = MemberKeys(events);
+        var forged = events.Where(k => !keys[k.Event.Member].Contains(k.Event.Signer)).ToList();
+        events = events.Where(k => keys[k.Event.Member].Contains(k.Event.Signer)).ToList();
+
         // The daily cap: each inviter's joined events of a UTC day, in date
-        // then ID order (section 3.5); the ID order is the list's, and
-        // OrderBy is stable.
+        // then ID order, among those kept (section 3.5); the ID order is
+        // the list's, and OrderBy is stable.
         var capRank = new Dictionary<string, int>(StringComparer.Ordinal);
         var days = events.Where(k => k.Event.Type == GroupEvents.Joined)
             .GroupBy(k => k.Event.Member + " " + GroupEvents.Day(k.Event.Date), StringComparer.Ordinal);
@@ -220,7 +227,50 @@ public sealed class GroupState
             (s, results, next) = Replay(events, cuts, capRank);
         }
 
+        foreach (var k in forged)
+        {
+            results[k.Id] = new GroupEventResult(k.Event, GroupVerdict.Forged, "signer isn't one of its member's keys");
+        }
+
         return (s, results);
+    }
+
+    // Each member's keys among the events (section 3.2, item 4): its member
+    // ID, and the new key of each of its rotated events whose statement
+    // verifies under a key already its own. Worked out before any replay
+    // and whatever their order: no event that claims another member can
+    // extend it.
+    private static Dictionary<string, HashSet<string>> MemberKeys(List<Entry> events)
+    {
+        var keys = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var k in events)
+        {
+            if (!keys.ContainsKey(k.Event.Member))
+            {
+                keys[k.Event.Member] = new HashSet<string>(StringComparer.Ordinal) { k.Event.Member };
+            }
+        }
+
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var k in events)
+            {
+                var ev = k.Event;
+                if (ev.Type != GroupEvents.Rotated || keys[ev.Member].Contains(ev.Signer) || ev.Statement is not { } st)
+                {
+                    continue;
+                }
+
+                if (Text(st, "newKey") == ev.Signer && Text(st, "oldKey") is { } oldKey && keys[ev.Member].Contains(oldKey) && VerifiedRotation(st) is not null)
+                {
+                    keys[ev.Member].Add(ev.Signer);
+                    changed = true;
+                }
+            }
+        }
+
+        return keys;
     }
 
     // Replays the events once, with the cuts applied from the start, and

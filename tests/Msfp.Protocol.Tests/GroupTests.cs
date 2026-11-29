@@ -159,7 +159,9 @@ public sealed class GroupTests
         var (joinedOld, oldId) = GroupEvents.Sign(a, new GroupEvent { Group = gid, Type = GroupEvents.Joined, Signer = aId, Member = aId, Seq = 3, Date = 1800000000, OwnerSeq = 2, NewMember = bId, Name = "B" });
         var (joinedNew, newId) = GroupEvents.Sign(a2, new GroupEvent { Group = gid, Type = GroupEvents.Joined, Signer = a2Id, Member = aId, Seq = 3, Date = 1800000000, OwnerSeq = 2, NewMember = bId, Name = "B" });
         (_, results) = GroupState.Compute(gid, [founded, joinedNew]);
-        Assert.Equal(GroupVerdict.Pending, results[newId].Verdict); // the rotation isn't there
+        // The rotation isn't there: a2 isn't one of A's keys yet, so the
+        // event isn't kept (section 3.2, item 4); it comes again with a sync.
+        Assert.Equal(GroupVerdict.Forged, results[newId].Verdict);
         (s, results) = GroupState.Compute(gid, [joinedOld, joinedNew, rotated, founded]);
         Assert.Equal(GroupVerdict.Counted, results[rotatedId].Verdict);
         Assert.Equal(a2Id, s.Members[aId].Key);
@@ -193,6 +195,46 @@ public sealed class GroupTests
         Assert.Equal(GroupVerdict.Refused, GroupState.Compute(gid, [founded, foreign]).Results[foreignId].Verdict);
         var (own, ownId) = GroupEvents.Sign(a, new GroupEvent { Group = gid, Type = GroupEvents.Revoked, Signer = aId, Member = aId, Seq = 2, Date = 1800000000, LastSeq = 1, Statement = Statement(a) });
         Assert.Equal(GroupVerdict.Counted, GroupState.Compute(gid, [founded, own]).Results[ownId].Verdict);
+    }
+
+    // An event that claims another member's seq, signed with the claimer's
+    // own key, is forged at once (groups section 3.2, item 4): it doesn't
+    // wait as pending, nor move that member's highest seq (which would leave
+    // a gap in its next event and freeze it), nor rank in its daily cap. A
+    // rotation's new key is the member's from its rotated event on.
+    [Fact]
+    public void EventOfAnotherMember()
+    {
+        var a = MsfpKey.Generate();
+        var a2 = MsfpKey.Generate();
+        var m = MsfpKey.Generate();
+        var (ka, ka2, km) = (Base64UrlText.Encode(a.Public()), Base64UrlText.Encode(a2.Public()), Base64UrlText.Encode(m.Public()));
+        const long now = 1800000000;
+        var (founded, gid) = GroupEvents.Sign(a, new GroupEvent
+        {
+            Type = GroupEvents.Founded, Signer = ka, Member = ka, Seq = 1, Date = now, OwnerSeq = 1, Name = "F",
+            Settings = GroupSettings.Default, Nonce = Base64UrlText.Encode(new byte[16]),
+        });
+        var (invite, _) = GroupEvents.Sign(a, new GroupEvent { Group = gid, Type = GroupEvents.Joined, Signer = ka, Member = ka, Seq = 2, Date = now, OwnerSeq = 2, NewMember = km, Name = "M" });
+        var (claim, claimId) = GroupEvents.Sign(m, new GroupEvent { Group = gid, Type = GroupEvents.Heir, Signer = km, Member = ka, Seq = 4, Date = now, OwnerSeq = 4, Target = km });
+        var (s, results) = GroupState.Compute(gid, [founded, invite, claim]);
+        Assert.Equal(GroupVerdict.Forged, results[claimId].Verdict);
+        Assert.Equal(2, s.Highest(ka));
+        Assert.True(s.Members.ContainsKey(km));
+
+        // A rotates to a2; its next event, signed with a2, counts.
+        var msg = Rotations.RotationStatement(a.Public(), a2.Public(), null, now);
+        var st = new JsonObject
+        {
+            ["oldKey"] = ka, ["newKey"] = ka2, ["nextCommitment"] = "", ["date"] = now,
+            ["oldSignature"] = Base64UrlText.Encode(a.Sign(msg)), ["newSignature"] = Base64UrlText.Encode(a2.Sign(msg)),
+        };
+        var (rotated, rotatedId) = GroupEvents.Sign(a2, new GroupEvent { Group = gid, Type = GroupEvents.Rotated, Signer = ka2, Member = ka, Seq = 3, Date = now, Statement = st });
+        var (after, afterId) = GroupEvents.Sign(a2, new GroupEvent { Group = gid, Type = GroupEvents.Heir, Signer = ka2, Member = ka, Seq = 4, Date = now, OwnerSeq = 3, Target = km });
+        (s, results) = GroupState.Compute(gid, [founded, invite, claim, rotated, after]);
+        Assert.Equal(GroupVerdict.Counted, results[rotatedId].Verdict);
+        Assert.Equal(GroupVerdict.Counted, results[afterId].Verdict);
+        Assert.Equal(km, s.Heir);
     }
 
     // An owner event replayed without counting takes its ownerSeq all the
