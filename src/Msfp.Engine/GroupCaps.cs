@@ -26,10 +26,11 @@ public sealed partial class MsfpEngine
     private readonly Dictionary<string, GroupComputed> _groupStates = new(StringComparer.Ordinal);
     private bool _groupStatesBuilt;
 
-    // The states computed (not taken from what was kept), for the tests.
-    private static long s_computes;
+    // The states this engine computed (not taken from what was kept), for
+    // the tests: per engine, so tests running at once don't count each other's.
+    private long _computes;
 
-    internal static long ComputesForTest => Interlocked.Read(ref s_computes);
+    internal long ComputesForTest => Interlocked.Read(ref _computes);
 
     private sealed record GroupComputed(byte[] Key, GroupState State, IReadOnlyDictionary<string, GroupEventResult> Results, HashSet<string> Keys);
 
@@ -55,7 +56,7 @@ public sealed partial class MsfpEngine
 
         if (c is null || !c.Key.AsSpan().SequenceEqual(key))
         {
-            Interlocked.Increment(ref s_computes);
+            Interlocked.Increment(ref _computes);
             var (s, results) = GroupState.Compute(id, envs);
             c = new GroupComputed(key, s, results, s.Members.Values.Select(m => m.Key).ToHashSet(StringComparer.Ordinal));
             lock (_groupStates)

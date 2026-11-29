@@ -92,13 +92,13 @@ public sealed class GroupCapsTests
         now = clock.GetUtcNow().ToUnixTimeSeconds();
         await f.Engine.ReceiveAsync(g.Id, Flood(1000, 150, "x-note"), [], "", default);
         Assert.Equal(102, (await EnvelopesAsync(f, g.Id)).Count);
-        var before = MsfpEngine.ComputesForTest;
+        var before = f.Engine.ComputesForTest;
         for (var i = 0; i < 5; i++)
         {
             await f.Engine.GroupAsync(g.Id);
         }
 
-        Assert.Equal(before, MsfpEngine.ComputesForTest);
+        Assert.Equal(before, f.Engine.ComputesForTest);
     }
 
     // group-pair's admission is a lookup in the members' keys, never a
@@ -113,13 +113,13 @@ public sealed class GroupCapsTests
         using var _n = n;
         var ga = await a.Engine.GroupAsync(g.Id);
         Assert.True(await a.Engine.GroupMemberKeyForTestAsync(Base64UrlText.Decode(MemberNamed(ga, "B"))!));
-        var before = MsfpEngine.ComputesForTest;
+        var before = a.Engine.ComputesForTest;
         for (var i = 0; i < 20; i++)
         {
             Assert.False(await a.Engine.GroupMemberKeyForTestAsync(MsfpKey.Generate().Public()));
         }
 
-        Assert.Equal(before, MsfpEngine.ComputesForTest);
+        Assert.Equal(before, a.Engine.ComputesForTest);
     }
 
     // Mail is capped per sender: twice the members (groups section 5). A
