@@ -18,12 +18,13 @@ public sealed class NonceMemory
     /// </summary>
     public const int MaxPerKey = 20_000;
 
-    /// <summary>The nonces kept of strangers' requests.</summary>
+    /// <summary>The nonces kept of strangers' requests; and, apart, of group members' heard on group-pair.</summary>
     public const int MaxStrangers = 1_000;
 
     private readonly object _lock = new();
     private readonly Dictionary<string, Dictionary<string, DateTimeOffset>> _seen = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTimeOffset> _strangers = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTimeOffset> _members = new(StringComparer.Ordinal); // group-pair's (key + nonce)
     private DateTimeOffset _last;
 
     /// <summary>A memory with no start: requests are refused by their date and nonce only.</summary>
@@ -54,12 +55,21 @@ public sealed class NonceMemory
     /// Remembers a request's nonce, signed by key: false when it was seen
     /// already, or there's no room for it.
     /// </summary>
-    public bool Add(ReadOnlySpan<byte> key, string nonce, DateTimeOffset now, bool known)
+    public bool Add(ReadOnlySpan<byte> key, string nonce, DateTimeOffset now, bool known) => Add(key, nonce, now, known, own: false);
+
+    /// <summary>
+    /// <see cref="Add(ReadOnlySpan{byte}, string, DateTimeOffset, bool)"/>;
+    /// with <paramref name="own"/>, a key that isn't a known server's goes
+    /// in a memory of its own, apart from those of servers using a code:
+    /// group-pair's (MSFP groups section 8).
+    /// </summary>
+    public bool Add(ReadOnlySpan<byte> key, string nonce, DateTimeOffset now, bool known, bool own)
     {
         var k = Convert.ToBase64String(key);
         lock (_lock)
         {
-            var full = _strangers.Count >= MaxStrangers;
+            var others = own ? _members : _strangers;
+            var full = others.Count >= MaxStrangers;
             if (known)
             {
                 full = _seen.TryGetValue(k, out var mine) && mine.Count >= MaxPerKey;
@@ -72,19 +82,19 @@ public sealed class NonceMemory
             }
 
             var dup = _seen.TryGetValue(k, out var m) && m.ContainsKey(nonce);
-            if (dup || _strangers.ContainsKey(k + nonce))
+            if (dup || _strangers.ContainsKey(k + nonce) || _members.ContainsKey(k + nonce))
             {
                 return false;
             }
 
             if (!known)
             {
-                if (_strangers.Count >= MaxStrangers)
+                if (others.Count >= MaxStrangers)
                 {
                     return false;
                 }
 
-                _strangers[k + nonce] = now;
+                others[k + nonce] = now;
                 return true;
             }
 
@@ -124,11 +134,14 @@ public sealed class NonceMemory
             }
         }
 
-        foreach (var (n, t) in _strangers.ToList())
+        foreach (var d in new[] { _strangers, _members })
         {
-            if (now - t > keep)
+            foreach (var (n, t) in d.ToList())
             {
-                _strangers.Remove(n);
+                if (now - t > keep)
+                {
+                    d.Remove(n);
+                }
             }
         }
 

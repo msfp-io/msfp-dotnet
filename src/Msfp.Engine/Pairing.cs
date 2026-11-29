@@ -385,6 +385,14 @@ public sealed partial class MsfpEngine
                     throw new MsfpException(MsfpError.NotFound);
                 }
 
+                // A group's code works while its maker holds the right to
+                // invite (MSFP groups section 2): checked now, on this
+                // server's copy.
+                if (!string.IsNullOrEmpty(c.Group) && !await MayInviteAsync(tx, c.Group).ConfigureAwait(false))
+                {
+                    throw new MsfpException(MsfpError.NotFound);
+                }
+
                 if (await tx.PeerByKeyAsync(key).ConfigureAwait(false) is not null)
                 {
                     known = true;
@@ -395,7 +403,14 @@ public sealed partial class MsfpEngine
                 await SpendCodeAsync(tx, c).ConfigureAwait(false);
                 p.JoiningGroup = c.Group;
                 p.NotByHand = !string.IsNullOrEmpty(c.Group); // a group's code: the group relation only (MSFP core section 7.7)
-                await tx.UnforgetAsync(SHA256.HashData(key)).ConfigureAwait(false);
+                // An ended key comes off the forgotten list; a blocked one
+                // stays blocked until the operator accepts it (AcceptAsync):
+                // a refusal leaves the block as it was (MSFP core section 7.4).
+                if (await tx.ForgottenAsync(SHA256.HashData(key)).ConfigureAwait(false) is not { Blocked: true })
+                {
+                    await tx.UnforgetAsync(SHA256.HashData(key)).ConfigureAwait(false);
+                }
+
                 await tx.PutPeerAsync(p).ConfigureAwait(false);
             }, ct).ConfigureAwait(false);
         }

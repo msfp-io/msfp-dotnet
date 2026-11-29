@@ -175,9 +175,6 @@ public sealed partial class MsfpEngine
     // A stored event's ID: SHA-256 of its payload, base64url.
     private static string StoredId(StoredEvent e) => GroupEvents.Id(Base64UrlText.Decode(e.Event) ?? []);
 
-    // The state a group's kept events give (groups section 3.5), whatever
-    // order they came in.
-    private static GroupState StateOf(GroupRecord g) => GroupState.Compute(g.Id, KeptEvents(g).Select(Envelope)).State;
 
     private static string Fingerprint(string key) =>
         Base64UrlText.Decode(key, 32) is { } k ? Keys.Fingerprint(k) : "";
@@ -307,8 +304,9 @@ public sealed partial class MsfpEngine
         ev = ev with
         {
             Group = ev.Type == GroupEvents.Founded ? null : g.Id, Signer = Base64UrlText.Encode(key.Public()), Member = g.Me,
-            // Never a seq it signed already, counted or not.
-            Seq = s.Highest(g.Me) + 1, Date = now.ToUnixTimeSeconds(),
+            // Never a seq it signed already, counted or not; never dated
+            // before its previous event, whatever the clock says (section 3.5).
+            Seq = s.Highest(g.Me) + 1, Date = Math.Max(now.ToUnixTimeSeconds(), s.LastDate(g.Me)),
         };
         if (s.Owner == g.Me && ev.Type is not (GroupEvents.Profile or GroupEvents.Left or GroupEvents.Rotated or GroupEvents.Revoked))
         {
@@ -320,7 +318,7 @@ public sealed partial class MsfpEngine
         }
 
         var (env, id) = GroupEvents.Sign(key, ev);
-        var (next, results) = GroupState.Compute(ev.Type == GroupEvents.Founded ? id : g.Id, KeptEvents(g).Select(Envelope).Append(env));
+        var (next, results) = Compute(ev.Type == GroupEvents.Founded ? id : g.Id, KeptEvents(g).Select(Envelope).Append(env));
         if (results.GetValueOrDefault(id) is not { Verdict: GroupVerdict.Counted })
         {
             throw new MsfpException(MsfpError.NoRight, results.GetValueOrDefault(id)?.Reason ?? "");
@@ -441,6 +439,19 @@ public sealed partial class MsfpEngine
 
     // A group's ID and name for a code inviting to it: this server must be
     // its owner or an admin.
+    // Whether this server holds the right to invite to a group now, on its
+    // copy (groups sections 2 and 3.5).
+    private async ValueTask<bool> MayInviteAsync(IStoreTx tx, string id)
+    {
+        if (tx is not IGroupsTx gt || await gt.GroupAsync(id).ConfigureAwait(false) is not { } g)
+        {
+            return false;
+        }
+
+        var s = StateOf(g);
+        return s.Members.ContainsKey(g.Me) && !s.Dissolved && s.IsAdmin(g.Me);
+    }
+
     private Task<(byte[] Id, string Name)> GroupForCodeAsync(string id, CancellationToken ct)
     {
         var gid = Base64UrlText.Decode(id, 32) ?? throw new MsfpException(MsfpError.NotFound);
@@ -714,6 +725,7 @@ public sealed partial class MsfpEngine
             await gt.DeleteGroupAsync(id).ConfigureAwait(false);
             await RefreshLinksAsync(tx).ConfigureAwait(false);
         }, ct).ConfigureAwait(false);
+        ForgetState(id);
         if (left is not null)
         {
             Notify(left);
@@ -935,6 +947,7 @@ public sealed partial class MsfpEngine
             env = new StoredMail { Id = mid, Mail = sealedMail.Mail, Signature = sealedMail.Signature, Expires = expires.ToUnixTimeSeconds() };
             (g.Mail ??= []).Add(env);
             (g.Sent ??= []).Add(new SentMail { Id = mid, To = to, Kind = kind, Expires = DateTimeOffset.FromUnixTimeSeconds(expires.ToUnixTimeSeconds()) });
+            TidyMail(g, s, Now());
             await GroupsOf(tx).PutGroupAsync(g).ConfigureAwait(false);
         }, ct).ConfigureAwait(false);
         await PushSoonAsync(id, [], [env!], "", ct).ConfigureAwait(false);

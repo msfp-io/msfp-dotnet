@@ -116,6 +116,35 @@ public sealed class CoreUnitTests
         Assert.False(stranger.Known);
     }
 
+    // Group members heard on group-pair fill a nonce memory of their own
+    // (MSFP groups section 8): a member hammering group-pair crowds out no
+    // server using a code.
+    [Fact]
+    public void GroupPairOwnMemory()
+    {
+        var k = MsfpKey.Generate();
+        var now = DateTimeOffset.UtcNow;
+        var v = new Verifier
+        {
+            Host = "a.example.org", Admit = _ => new(true, false), Seen = new NonceMemory(),
+            OwnMemory = target => target.EndsWith("/group-pair", StringComparison.Ordinal),
+        };
+        for (var i = 0; i < NonceMemory.MaxStrangers; i++)
+        {
+            var h = new HeaderList();
+            var body = Encoding.UTF8.GetBytes($"{{\"a\":{i}}}");
+            Signing.SignRequest("POST", "a.example.org", "/f/group-pair", body, k, now).Apply(h);
+            v.Check("POST", "/f/group-pair", h, body, now);
+        }
+
+        var more = new HeaderList();
+        Signing.SignRequest("POST", "a.example.org", "/f/group-pair", "{}"u8, k, now).Apply(more);
+        Assert.Throws<ProtocolException>(() => v.Check("POST", "/f/group-pair", more, "{}"u8, now));
+        var pair = new HeaderList();
+        Signing.SignRequest("POST", "a.example.org", "/f/pair", "{}"u8, k, now).Apply(pair);
+        Assert.False(v.Check("POST", "/f/pair", pair, "{}"u8, now).Known);
+    }
+
     [Fact]
     public async Task AdmitAndForgottenAsync()
     {

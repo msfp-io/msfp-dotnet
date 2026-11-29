@@ -179,6 +179,7 @@ public sealed partial class MsfpEngine
         Verified v;
         try
         {
+            s_admitting.Value = call;
             v = await Verifier().CheckAsync(r.Method, r.Target, r.Headers, body, Now(), ct).ConfigureAwait(false);
         }
         catch (ForgottenException f)
@@ -310,6 +311,7 @@ public sealed partial class MsfpEngine
             AdmitAsync = AdmitAsync,
             ForgottenAsync = IsForgottenAsync,
             Former = FormerHost,
+            OwnMemory = target => target.EndsWith("/" + CallGroupPair, StringComparison.Ordinal),
         };
         lock (_keysLock)
         {
@@ -317,12 +319,15 @@ public sealed partial class MsfpEngine
         }
     }
 
+    // The call a request being checked is for, for AdmitAsync.
+    private static readonly AsyncLocal<string?> s_admitting = new();
+
     // Whether a key may be heard (MSFP core section 6.5): a peer's current key,
-    // in any state; its previous one while still heard; anyone while a
-    // code of ours is live (on pair: the check of the call is pair's); a
-    // member of one of our groups (on group-pair, groups section 8), heard
-    // as a stranger, with the strangers' nonce memory. CheckAsync lets
-    // strangers through on those two calls only.
+    // in any state; its previous one while still heard; on pair, anyone
+    // while a code of ours is live (the check of the call is pair's); on
+    // group-pair, a member of one of our groups (groups section 8), heard
+    // as a stranger with a nonce memory of its own, found by a lookup.
+    // Strangers are heard on those two calls only.
     private async ValueTask<Admission> AdmitAsync(byte[] key, CancellationToken ct)
     {
         if (await PeerHeardAsync(key, ct).ConfigureAwait(false) is not null)
@@ -330,11 +335,19 @@ public sealed partial class MsfpEngine
             return new Admission(true, true);
         }
 
-        var live = false;
-        var now = Now();
-        await _store.ReadAsync(async tx => live = (await tx.CodesAsync().ConfigureAwait(false)).Any(c => c.Expires > now), ct)
-            .ConfigureAwait(false);
-        return new Admission(live || await GroupMemberAsync(key, ct).ConfigureAwait(false), false);
+        switch (s_admitting.Value)
+        {
+            case CallGroupPair:
+                return new Admission(await GroupMemberAsync(key, ct).ConfigureAwait(false), false);
+            case CallPair:
+                var live = false;
+                var now = Now();
+                await _store.ReadAsync(async tx => live = (await tx.CodesAsync().ConfigureAwait(false)).Any(c => c.Expires > now), ct)
+                    .ConfigureAwait(false);
+                return new Admission(live, false);
+            default:
+                return new Admission(false, false);
+        }
     }
 
     // Whether a key is a server's whose pairing with this one ended, or

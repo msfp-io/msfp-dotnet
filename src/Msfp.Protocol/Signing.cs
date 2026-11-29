@@ -342,6 +342,14 @@ public sealed class Verifier
     public Func<byte[], CancellationToken, ValueTask<bool>>? ForgottenAsync { get; init; }
 
     /// <summary>
+    /// Whether a request to this target (its path as sent) from a key that
+    /// isn't a known server's goes in a nonce memory of its own, apart from
+    /// those of servers using a pairing code: group-pair's, from members of
+    /// the receiver's groups (MSFP groups section 8). Null: none does.
+    /// </summary>
+    public Func<string, bool>? OwnMemory { get; init; }
+
+    /// <summary>
     /// Verifies a request: method, target (its path and query as sent),
     /// headers and body, at now. It checks only that the request was
     /// signed by the key it names, for this server, recently, and never
@@ -353,7 +361,7 @@ public sealed class Verifier
     {
         var (key, nonce, former) = CheckSignature(method, target, headers, body, now);
         Admission? a = Admit is null ? null : Admit(key);
-        return Remember(key, nonce, former, now, a, () => Forgotten is not null && Forgotten(key));
+        return Remember(key, nonce, former, now, a, () => Forgotten is not null && Forgotten(key), OwnMemory?.Invoke(target) == true);
     }
 
     /// <summary>
@@ -374,7 +382,7 @@ public sealed class Verifier
             forgotten = ForgottenAsync is not null ? await ForgottenAsync(key, ct).ConfigureAwait(false) : Forgotten?.Invoke(key) == true;
         }
 
-        return Remember(key, nonce, former, now, a, () => forgotten);
+        return Remember(key, nonce, former, now, a, () => forgotten, OwnMemory?.Invoke(target) == true);
     }
 
     // The checks of MSFP core section 6.4 up to the signature: the key, the
@@ -449,7 +457,7 @@ public sealed class Verifier
     // Only once the signature is good, and the key one this server hears,
     // is the nonce remembered: nobody can fill the memory with nonces, or
     // keys, they made up.
-    private Verified Remember(byte[] key, string nonce, bool former, DateTimeOffset now, Admission? admission, Func<bool> forgotten)
+    private Verified Remember(byte[] key, string nonce, bool former, DateTimeOffset now, Admission? admission, Func<bool> forgotten, bool own)
     {
         var bad = new ProtocolException(ProtocolError.Signature);
         var known = true;
@@ -473,7 +481,7 @@ public sealed class Verifier
             }
         }
 
-        if (!Seen.Add(key, nonce, now, known))
+        if (!Seen.Add(key, nonce, now, known, own))
         {
             throw bad;
         }

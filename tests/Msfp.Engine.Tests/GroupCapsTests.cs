@@ -1,0 +1,289 @@
+using System.Text.Json.Nodes;
+using Msfp.Protocol;
+
+namespace Msfp.Tests;
+
+// What a copy of a group keeps at most, and the group fixes that go with
+// it (msfp-go's groups_caps_test.go): caps on events and mail, the state
+// kept while the events are the same, group-pair's admission a lookup,
+// expired and handled mail, dates that follow seqs, codes checked at use,
+// blocks kept until an operator accepts, unsettled pairings, group-sync's
+// order.
+public sealed class GroupCapsTests
+{
+    private static async Task<TestServer> ServerAsync(Network net, string name, FakeTime? clock = null) =>
+        await TestServer.StartAsync(net, $"https://{name.ToLowerInvariant()}.example.org", name, clock: clock);
+
+    private static async Task SettleAsync(params TestServer[] servers)
+    {
+        for (var i = 0; i < 8; i++)
+        {
+            foreach (var s in servers)
+            {
+                await s.WaitAsync();
+            }
+
+            await Task.Delay(20);
+        }
+    }
+
+    private static async Task JoinGroupAsync(TestServer inviter, TestServer member, string group, params TestServer[] others)
+    {
+        var (code, _) = await inviter.Engine.MakeCodeWithAsync(new CodeOptions { Group = group });
+        await member.Engine.RedeemCodeAsync(code);
+        var ours = (await inviter.Engine.PeersAsync()).Single(p => p.State == PeerState.Ours);
+        await inviter.Engine.AcceptAsync(ours.Id);
+        await SettleAsync([inviter, member, .. others]);
+    }
+
+    private static async Task<(TestServer A, TestServer B, TestServer N, GroupView G)> TrioAsync(Network net, FakeTime? clock = null)
+    {
+        var a = await ServerAsync(net, "A", clock);
+        var b = await ServerAsync(net, "B", clock);
+        var n = await ServerAsync(net, "N", clock);
+        var g = await a.Engine.CreateGroupAsync("Family");
+        await JoinGroupAsync(a, b, g.Id);
+        await JoinGroupAsync(a, n, g.Id, b);
+        await SettleAsync(a, b, n);
+        return (a, b, n, g);
+    }
+
+    private static async Task<PeerView?> PeerNamedAsync(TestServer s, string name) =>
+        (await s.Engine.PeersAsync()).FirstOrDefault(p => p.Name == name);
+
+    private static string MemberNamed(GroupView v, string name) => v.Members.First(m => m.Name == name).Id;
+
+    private static async Task<List<GroupEnvelope>> EnvelopesAsync(TestServer s, string id)
+    {
+        var g = await s.Store.ReadAsync(async tx => await ((IGroupsTx)tx).GroupAsync(id), default);
+        return g is null ? [] : g.Events.Concat(g.Held ?? []).Select(e => new GroupEnvelope { Event = e.Event, Signature = e.Signature }).ToList();
+    }
+
+    // A member flooding its neighbours' copies: 100 events of one member a
+    // day, 10 of them profiles, 100 not ready per member (groups section
+    // 3.2). The state is computed once while the events are the same.
+    [Fact]
+    public async Task EventCaps()
+    {
+        var net = new Network();
+        var clock = new FakeTime(1800000000);
+        using var a = await ServerAsync(net, "A", clock);
+        var g = await a.Engine.CreateGroupAsync("Family");
+        var basis = await EnvelopesAsync(a, g.Id); // founded, A's profile
+        var now = clock.GetUtcNow().ToUnixTimeSeconds();
+        List<GroupEnvelope> Flood(long from, int n, string type) =>
+            Enumerable.Range(0, n).Select(i => a.Engine.SignGroupEventForTest(g.Id, new GroupEvent { Type = type, Seq = from + i, Date = now, Name = "A" })).ToList();
+        async Task<TestServer> CopyAsync(string name)
+        {
+            var c = await ServerAsync(net, name, clock);
+            await c.Engine.SeedGroupAsync(g.Id);
+            await c.Engine.ReceiveAsync(g.Id, basis, [], "", default);
+            return c;
+        }
+
+        using var c = await CopyAsync("C");
+        await c.Engine.ReceiveAsync(g.Id, Flood(3, 150, "x-note"), [], "", default);
+        Assert.Equal(100, (await EnvelopesAsync(c, g.Id)).Count);
+        using var d = await CopyAsync("D");
+        await d.Engine.ReceiveAsync(g.Id, Flood(3, 20, GroupEvents.Profile), [], "", default);
+        Assert.Equal(11, (await EnvelopesAsync(d, g.Id)).Count);
+        using var f = await CopyAsync("F");
+        clock.Advance(TimeSpan.FromDays(1));
+        now = clock.GetUtcNow().ToUnixTimeSeconds();
+        await f.Engine.ReceiveAsync(g.Id, Flood(1000, 150, "x-note"), [], "", default);
+        Assert.Equal(102, (await EnvelopesAsync(f, g.Id)).Count);
+        var before = MsfpEngine.ComputesForTest;
+        for (var i = 0; i < 5; i++)
+        {
+            await f.Engine.GroupAsync(g.Id);
+        }
+
+        Assert.Equal(before, MsfpEngine.ComputesForTest);
+    }
+
+    // group-pair's admission is a lookup in the members' keys, never a
+    // replay (groups section 8).
+    [Fact]
+    public async Task PairAdmissionLookup()
+    {
+        var net = new Network();
+        var (a, b, n, g) = await TrioAsync(net);
+        using var _a = a;
+        using var _b = b;
+        using var _n = n;
+        var ga = await a.Engine.GroupAsync(g.Id);
+        Assert.True(await a.Engine.GroupMemberKeyForTestAsync(Base64UrlText.Decode(MemberNamed(ga, "B"))!));
+        var before = MsfpEngine.ComputesForTest;
+        for (var i = 0; i < 20; i++)
+        {
+            Assert.False(await a.Engine.GroupMemberKeyForTestAsync(MsfpKey.Generate().Public()));
+        }
+
+        Assert.Equal(before, MsfpEngine.ComputesForTest);
+    }
+
+    // Mail is capped per sender: twice the members (groups section 5). A
+    // mail to this server it handled isn't kept again if it comes back
+    // after being pushed out.
+    [Fact]
+    public async Task MailCaps()
+    {
+        var net = new Network();
+        var (a, b, n, g) = await TrioAsync(net);
+        using var _a = a;
+        using var _b = b;
+        using var _n = n;
+        var gb = await b.Engine.GroupAsync(g.Id);
+        var nId = MemberNamed(gb, "N");
+        for (var i = 0; i < 20; i++)
+        {
+            await b.Engine.SendMailForTestAsync(g.Id, nId, "request", null);
+        }
+
+        await SettleAsync(a, b, n);
+        var fromB = (await a.Engine.GroupMailForTestAsync(g.Id)).Count(m => GroupEvents.PeekMail(m)?.From == MemberNamed(gb, "B"));
+        Assert.InRange(fromB, 0, 6);
+
+        gb = await b.Engine.GroupAsync(g.Id);
+        var request = gb.Requests.Single(r => r.From == nId).Mail;
+        var mail = await n.Engine.GroupMailForTestAsync(g.Id);
+        await b.Engine.RefuseRequestAsync(g.Id, request);
+        await b.Engine.LiftRefusalAsync(g.Id, nId);
+        await b.Engine.DropGroupMailForTestAsync(g.Id);
+        await b.Engine.ReceiveAsync(g.Id, [], mail, "", default);
+        await SettleAsync(a, b, n);
+        Assert.DoesNotContain((await b.Engine.GroupAsync(g.Id)).Requests, r => r.Mail == request);
+    }
+
+    // A request answered after it expired: its sender refuses the
+    // group-pair (groups section 8.3), and the two aren't linked.
+    [Fact]
+    public async Task RequestExpired()
+    {
+        var net = new Network();
+        var clock = new FakeTime(1800000000);
+        var (a, b, n, g) = await TrioAsync(net, clock);
+        using var _a = a;
+        using var _b = b;
+        using var _n = n;
+        var request = Assert.Single((await b.Engine.GroupAsync(g.Id)).Requests);
+        clock.Advance(GroupEvents.MailLifetime + TimeSpan.FromHours(1));
+        await Assert.ThrowsAsync<MsfpException>(() => b.Engine.AcceptRequestAsync(g.Id, request.Mail));
+        await SettleAsync(a, b, n);
+        Assert.NotEqual(PeerState.Paired, (await PeerNamedAsync(n, "B"))?.State);
+    }
+
+    // A member's clock set back: its next event is dated no earlier than
+    // its last, and counts (groups section 3.5, dates follow seqs).
+    [Fact]
+    public async Task ClockBack()
+    {
+        var net = new Network();
+        var clock = new FakeTime(1800000000);
+        using var a = await ServerAsync(net, "A", clock);
+        var g = await a.Engine.CreateGroupAsync("Family");
+        clock.Advance(TimeSpan.FromHours(-48));
+        await a.Engine.SetGroupSettingsAsync(g.Id, "Family, later", GroupSettings.Default);
+        Assert.Equal("Family, later", (await a.Engine.GroupAsync(g.Id)).Name);
+    }
+
+    // A group code stops working when its maker loses the right to invite
+    // (groups section 2): checked when it is used.
+    [Fact]
+    public async Task CodeAfterRoleLost()
+    {
+        var net = new Network();
+        var (a, b, n, g) = await TrioAsync(net);
+        using var _a = a;
+        using var _b = b;
+        using var _n = n;
+        var bId = MemberNamed(await a.Engine.GroupAsync(g.Id), "B");
+        await a.Engine.SetAdminAsync(g.Id, bId, true);
+        await SettleAsync(a, b, n);
+        var (code, _) = await b.Engine.MakeCodeWithAsync(new CodeOptions { Group = g.Id });
+        await a.Engine.SetAdminAsync(g.Id, bId, false);
+        await SettleAsync(a, b, n);
+        using var c = await ServerAsync(net, "C");
+        await Assert.ThrowsAsync<MsfpException>(() => c.Engine.RedeemCodeAsync(code));
+        Assert.Null(await PeerNamedAsync(b, "C"));
+    }
+
+    // Redeeming a code doesn't lift a block: only the operator's acceptance
+    // does; a refusal leaves it (MSFP core section 7.4).
+    [Fact]
+    public async Task BlockKeptUntilAccepted()
+    {
+        var net = new Network();
+        using var a = await ServerAsync(net, "A");
+        using var x = await ServerAsync(net, "X");
+        async Task<PeerView> RedeemAsync()
+        {
+            var (code, _) = await a.Engine.MakeCodeAsync("for X");
+            await x.Engine.RedeemCodeAsync(code);
+            await SettleAsync(a, x);
+            return (await PeerNamedAsync(a, "X"))!;
+        }
+
+        await a.Engine.AcceptAsync((await RedeemAsync()).Id);
+        await a.Engine.BlockPeerAsync((await PeerNamedAsync(a, "X"))!.Id);
+        var key = x.Engine.PublicKeyForTest;
+        Assert.True(await a.Engine.BlockedForTestAsync(key));
+        var waiting = await RedeemAsync();
+        Assert.True(await a.Engine.BlockedForTestAsync(key));
+        await a.Engine.EndAsync(waiting.Id);
+        Assert.True(await a.Engine.BlockedForTestAsync(key));
+        waiting = await RedeemAsync();
+        await a.Engine.AcceptAsync(waiting.Id);
+        Assert.False(await a.Engine.BlockedForTestAsync(key));
+    }
+
+    // A request from a member this server holds in a pairing not settled
+    // yet is dropped: the pairing doesn't gain the group (groups section
+    // 4.1).
+    [Fact]
+    public async Task RequestFromUnsettled()
+    {
+        var net = new Network();
+        var (a, b, n, g) = await TrioAsync(net);
+        using var _a = a;
+        using var _b = b;
+        using var _n = n;
+        foreach (var r in (await b.Engine.GroupAsync(g.Id)).Requests)
+        {
+            await b.Engine.RefuseRequestAsync(g.Id, r.Mail);
+            await b.Engine.LiftRefusalAsync(g.Id, r.From);
+        }
+
+        var (code, _) = await n.Engine.MakeCodeAsync("for B");
+        await b.Engine.RedeemCodeAsync(code);
+        await SettleAsync(b, n);
+        await n.Engine.DropGroupMailForTestAsync(g.Id);
+        var gn = await n.Engine.GroupAsync(g.Id);
+        await n.Engine.SendMailForTestAsync(g.Id, MemberNamed(gn, "B"), "request", null);
+        await SettleAsync(a, b, n);
+        Assert.DoesNotContain(g.Id, (await PeerNamedAsync(b, "N"))?.Groups ?? []);
+    }
+
+    // group-sync's answer is sorted by member, then seq, before its cap
+    // (groups section 8.1).
+    [Fact]
+    public async Task SyncSorted()
+    {
+        var net = new Network();
+        var (a, b, n, g) = await TrioAsync(net);
+        using var _a = a;
+        using var _b = b;
+        using var _n = n;
+        var onA = (await PeerNamedAsync(b, "A"))!;
+        var (status, body) = await b.Engine.CallForTestAsync(onA.Id, "group-sync",
+            System.Text.Encoding.UTF8.GetBytes("{\"group\":\"" + g.Id + "\",\"have\":{}}"));
+        Assert.Equal(200, status);
+        var heads = JsonNode.Parse(body)!["events"]!.AsArray().Select(e =>
+        {
+            var p = JsonNode.Parse(Base64UrlText.Decode(e!["event"]!.GetValue<string>())!)!;
+            return (Member: p["member"]!.GetValue<string>(), Seq: p["seq"]!.GetValue<long>());
+        }).ToList();
+        Assert.True(heads.Count >= 5);
+        Assert.Equal(heads.OrderBy(h => h.Member, StringComparer.Ordinal).ThenBy(h => h.Seq).ToList(), heads);
+    }
+}

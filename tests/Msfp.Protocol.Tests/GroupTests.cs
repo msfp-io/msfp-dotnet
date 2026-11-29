@@ -258,7 +258,8 @@ public sealed class GroupTests
         var (left, leftId) = GroupEvents.Sign(b, new GroupEvent { Group = gid, Type = GroupEvents.Left, Signer = bm, Member = bm, Seq = 1, Date = now });
         GroupEnvelope admin;
         string adminId;
-        for (var d = now; ; d++)
+        var d = now;
+        for (; ; d++)
         {
             (admin, adminId) = GroupEvents.Sign(a, new GroupEvent { Group = gid, Type = GroupEvents.Admin, Signer = am, Member = am, Seq = 3, Date = d, OwnerSeq = 3, Target = bm, On = true });
             if (string.CompareOrdinal(leftId, adminId) < 0)
@@ -267,9 +268,10 @@ public sealed class GroupTests
             }
         }
 
+        // Dated no earlier than the admin event: dates follow seqs.
         var (settings, settingsId) = GroupEvents.Sign(a, new GroupEvent
         {
-            Group = gid, Type = GroupEvents.Settings, Signer = am, Member = am, Seq = 4, Date = now, OwnerSeq = 4, Name = "G",
+            Group = gid, Type = GroupEvents.Settings, Signer = am, Member = am, Seq = 4, Date = d, OwnerSeq = 4, Name = "G",
             Settings = new GroupSettings(1, 5),
         });
         var r = GroupState.Compute(gid, [founded, joined, left, admin, settings]);
@@ -321,5 +323,53 @@ public sealed class GroupTests
         Assert.Equal(GroupVerdict.Pending, results[laterId].Verdict);
         Assert.Equal(1, s.Seq(aId));
         Assert.Equal(3, s.Highest(aId));
+    }
+
+    // A joined naming a key that is a banned member's, or a member's, under
+    // any of its keys doesn't count (groups section 3.3): a banned member
+    // that rotated isn't let back in by its new key, nor is a member named
+    // twice.
+    [Fact]
+    public void JoinedUnderAnyKey()
+    {
+        for (var round = 0; round < 20; round++)
+        {
+            var (a, m, m2, c, c2) = (MsfpKey.Generate(), MsfpKey.Generate(), MsfpKey.Generate(), MsfpKey.Generate(), MsfpKey.Generate());
+            var (am, mm, cm) = (Base64UrlText.Encode(a.Public()), Base64UrlText.Encode(m.Public()), Base64UrlText.Encode(c.Public()));
+            const long at = 1800000000;
+            var now = DateTimeOffset.FromUnixTimeSeconds(at);
+            var (founded, gid) = GroupEvents.Sign(a, new GroupEvent
+            {
+                Type = GroupEvents.Founded, Signer = am, Member = am, Seq = 1, Date = at, OwnerSeq = 1, Name = "F",
+                Settings = GroupSettings.Default, Nonce = Base64UrlText.Encode(new byte[16]),
+            });
+            GroupEnvelope Rotated(MsfpKey old, MsfpKey nu, string member)
+            {
+                var rot = Rotations.SignRotation(old, nu, null, now);
+                var st = new JsonObject
+                {
+                    ["oldKey"] = Base64UrlText.Encode(old.Public()), ["newKey"] = Base64UrlText.Encode(nu.Public()), ["date"] = rot.Date,
+                    ["oldSignature"] = Base64UrlText.Encode(rot.OldSignature), ["newSignature"] = Base64UrlText.Encode(rot.NewSignature),
+                };
+                return GroupEvents.Sign(nu, new GroupEvent
+                {
+                    Group = gid, Type = GroupEvents.Rotated, Signer = Base64UrlText.Encode(nu.Public()), Member = member, Seq = 1, Date = at, Statement = st,
+                }).Envelope;
+            }
+
+            (GroupEnvelope Env, string Id) Ev(long seq, GroupEvent e) =>
+                GroupEvents.Sign(a, e with { Group = gid, Signer = am, Member = am, Seq = seq, Date = at, OwnerSeq = seq });
+            var joinM = Ev(2, new GroupEvent { Type = GroupEvents.Joined, NewMember = mm, Name = "M" }).Env;
+            var joinC = Ev(3, new GroupEvent { Type = GroupEvents.Joined, NewMember = cm, Name = "C" }).Env;
+            var ban = Ev(4, new GroupEvent { Type = GroupEvents.Banned, Target = mm, LastSeq = 1 }).Env;
+            var again = Ev(5, new GroupEvent { Type = GroupEvents.Joined, NewMember = Base64UrlText.Encode(m2.Public()), Name = "M, new key" });
+            var twice = Ev(6, new GroupEvent { Type = GroupEvents.Joined, NewMember = Base64UrlText.Encode(c2.Public()), Name = "C, new key" });
+            var (s, results) = GroupState.Compute(gid, [founded, joinM, joinC, Rotated(m, m2, mm), Rotated(c, c2, cm), ban, again.Env, twice.Env]);
+            Assert.NotEqual(GroupVerdict.Counted, results[again.Id].Verdict);
+            Assert.NotEqual(GroupVerdict.Counted, results[twice.Id].Verdict);
+            Assert.Equal(2, s.Members.Count);
+            Assert.Equal(mm, s.MemberByKey(Base64UrlText.Encode(m2.Public())));
+            Assert.Equal(cm, s.MemberByKey(Base64UrlText.Encode(c2.Public())));
+        }
     }
 }
