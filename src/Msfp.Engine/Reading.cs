@@ -11,7 +11,7 @@ public sealed partial class MsfpEngine
 {
     // The bounds of what is kept of a peer (MSFP Media listing 2.2, MSFP catalog section 6).
     private const int MaxLibraries = 200;
-    private const int MaxPeerTitles = 1_000_000;
+    internal const int MostPeerTitles = 1_000_000;
     private const int MaxGoneKey = 128;
 
     // How long a reading may take (MSFP Media listing 3.2: 5 minutes); the
@@ -21,6 +21,46 @@ public sealed partial class MsfpEngine
 
     // How long after the start the first readings go.
     private static readonly TimeSpan FirstReading = TimeSpan.FromMinutes(1);
+
+    // How long readings of changes may follow each other: the next reading
+    // after that is whole, so that what a peer's gone never named is dropped
+    // all the same (MSFP Media listing 3.2).
+    private static readonly TimeSpan WholeEvery = TimeSpan.FromHours(24);
+
+    // How many peers' catalogs are read at once: a whole list may be large,
+    // and the store's writes are shared.
+    private const int ReadingsAtOnce = 2;
+
+    private readonly SemaphoreSlim _readingGate = new(ReadingsAtOnce, ReadingsAtOnce);
+
+    // When each peer's last whole reading was, or when this engine first read
+    // it (after a restart).
+    private readonly Dictionary<string, DateTimeOffset> _wholeRead = new(StringComparer.Ordinal);
+
+    // Whether a peer's next reading must be whole, its last whole one
+    // WholeEvery ago; noted as now when none is known.
+    private bool WholeDue(string id, DateTimeOffset now)
+    {
+        lock (_readingLocks)
+        {
+            if (!_wholeRead.TryGetValue(id, out var last))
+            {
+                _wholeRead[id] = now;
+                return false;
+            }
+
+            return now - last >= WholeEvery || now < last;
+        }
+    }
+
+    // Notes a peer's whole reading, done now.
+    private void WholeRead(string id, DateTimeOffset now)
+    {
+        lock (_readingLocks)
+        {
+            _wholeRead[id] = now;
+        }
+    }
 
     // The readings of peers' catalogs: one at a time per peer, each on its
     // schedule (in memory: after a restart, a minute after the start).
@@ -100,6 +140,7 @@ public sealed partial class MsfpEngine
         {
             async Task Run(CancellationToken c)
             {
+                await _readingGate.WaitAsync(c).ConfigureAwait(false);
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(c);
                 cts.CancelAfter(ReadingTime);
                 try
@@ -117,6 +158,10 @@ public sealed partial class MsfpEngine
                 {
                     // The reading's 5 minutes are over (ReadCatalogAsync kept it as a timeout).
                     _log.LogInformation("msfp: a peer's catalog couldn't be read: {Peer} timed out", id);
+                }
+                finally
+                {
+                    _readingGate.Release();
                 }
             }
 
@@ -346,9 +391,15 @@ public sealed partial class MsfpEngine
     private MsfpException Refused(PeerRecord p, Reply r)
     {
         var e = Problems.RefusalError(r.Status, r.Problem ?? "");
-        if (e.Code == MsfpError.NotFound)
+        if (e.Code == MsfpError.Gone)
         {
-            HelloNow(p.Id);
+            // Held for this server, and no longer: its titles are read again
+            // (MSFP Media base 4).
+            ReadSoon(p.Id);
+        }
+        else if (e.Code == MsfpError.NotFound)
+        {
+            NotFoundHello(p.Id);
         }
 
         return new MsfpException(e.Code, $"a signed refusal: {r.Status}")
@@ -428,7 +479,18 @@ public sealed partial class MsfpEngine
     /// <exception cref="MsfpException"><see cref="MsfpError.NotFound"/>, <see cref="MsfpError.NotPaired"/>,
     /// <see cref="MsfpError.Uncallable"/>, <see cref="MsfpError.Suspended"/>, <see cref="MsfpError.NotSupported"/>,
     /// <see cref="MsfpError.Unreachable"/>, <see cref="MsfpError.BackingOff"/>, and a peer's refusals.</exception>
-    public Task<int> ReadNowAsync(string peer, CancellationToken ct = default) => ReadCatalogAsync(peer, false, ct);
+    public async Task<int> ReadNowAsync(string peer, CancellationToken ct = default)
+    {
+        await _readingGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await ReadCatalogAsync(peer, false, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _readingGate.Release();
+        }
+    }
 
     // A titles answer as read: each title and each gone key on its own, so
     // that a bad one is skipped alone; the other members of the wrong type
@@ -451,10 +513,12 @@ public sealed partial class MsfpEngine
 
     // Reads a peer's titles in the libraries wanted of it, and keeps them
     // (MSFP Media listing 3.2): only what changed since the last reading, when
-    // the peer gives changes and the libraries are the same; the whole list
-    // otherwise, after which titles not seen are dropped. A reading that
-    // fails keeps what was kept before it: a whole list is held in memory
-    // until its last page, then kept in one Update.
+    // the peer gives changes and the libraries are the same, and the last
+    // whole reading isn't a day old; the whole list otherwise, after which
+    // titles not seen are dropped. A reading that fails keeps what was kept
+    // before it: a whole list is staged in the store page by page
+    // (IReadingTx), or held in memory without it, until its last page. A
+    // peer's titles kept stay within MsfpConfig.MaxPeerTitles.
     private async Task<int> ReadCatalogAsync(string id, bool background, CancellationToken ct)
     {
         var l = ReadingLock(id);
@@ -529,8 +593,69 @@ public sealed partial class MsfpEngine
         // then, whose titles tell (a reading of changes may carry none).
         // This draft's libraries carry none: it costs them nothing.
         var since = !kinds && (p.CatalogRead.Wants ?? []).SequenceEqual(libs, StringComparer.Ordinal) ? p.CatalogRead.Seq : 0;
+        if (since > 0 && WholeDue(id, Now()))
+        {
+            since = 0;
+        }
+
+        // staging: the store keeps a whole list's pages apart as they come,
+        // and counts what is kept; else they are held in memory (whole).
+        var staging = false;
+        await _store.ReadAsync(tx =>
+        {
+            staging = tx is IReadingTx;
+            return ValueTask.CompletedTask;
+        }, ct).ConfigureAwait(false);
+        var staged = false; // pages staged, to drop if the reading fails
+        try
+        {
+            var kept = await ReadPagesAsync(p, libs, kinds, since, reading, staging, () => staged = true, background, counted, sawChanges, ct)
+                .ConfigureAwait(false);
+            staged = false;
+            return kept;
+        }
+        finally
+        {
+            if (staged)
+            {
+                try
+                {
+                    await _store.UpdateAsync(tx => ((IReadingTx)tx).DropStagedAsync(id), CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    _log.LogWarning(e, "msfp: a failed reading's pages couldn't be dropped: {Peer}", id);
+                }
+            }
+        }
+    }
+
+    // Over the bound of titles kept: the next reading is whole, and drops
+    // what this one's pages, or earlier changes, added.
+    private async Task<MsfpException> TooManyAsync(string id)
+    {
+        await _store.UpdateAsync(async tx =>
+        {
+            if (await tx.PeerAsync(id).ConfigureAwait(false) is { } q)
+            {
+                q.CatalogRead = q.CatalogRead with { Seq = 0 };
+                await tx.PutPeerAsync(q).ConfigureAwait(false);
+            }
+        }, CancellationToken.None).ConfigureAwait(false);
+        return new MsfpException(MsfpError.Unreachable, $"more than {_cfg.MaxPeerTitles} titles") { Failure = ReadFailure.NotUnderstood };
+    }
+
+    // The over-the-bound refusal of a page's Update, which undoes it.
+    private sealed class OverBound : Exception;
+
+    // The pages of a reading, kept as ReadTitlesAsync says.
+    private async Task<int> ReadPagesAsync(PeerRecord p, List<string> libs, bool kinds, long since, long reading, bool staging,
+        Action onStaged, bool background, Action<int> counted, Action<bool> sawChanges, CancellationToken ct)
+    {
+        var id = p.Id;
         long seq = 0;
-        var whole = new List<Title>(); // a whole list's titles, kept once read to its end
+        var whole = new List<Title>(); // a whole list's titles, without staging, kept once read to its end
+        var staged = false;
         var first = true;
         var changes = false;
         var kept = 0;
@@ -604,31 +729,64 @@ public sealed partial class MsfpEngine
 
             kept += page.Count;
             counted(kept);
-            if (kept > MaxPeerTitles)
+            if (kept > _cfg.MaxPeerTitles)
             {
-                throw new MsfpException(MsfpError.Unreachable, $"more than {MaxPeerTitles} titles") { Failure = ReadFailure.NotUnderstood };
+                throw await TooManyAsync(id).ConfigureAwait(false);
             }
 
-            if (!changes)
+            // A whole list is kept only once read to its end: until then the
+            // previous one stays, and a reading that fails halfway leaves
+            // nothing of its pages (MSFP Media listing 3.2).
+            if (!changes && !staging)
             {
-                // A whole list is kept only once read to its end: until then
-                // the previous one stays (MSFP Media listing 3.2).
                 whole.AddRange(page);
+            }
+            else if (!changes)
+            {
+                var drop = !staged;
+                await _store.UpdateAsync(async tx =>
+                {
+                    var rt = (IReadingTx)tx;
+                    if (drop)
+                    {
+                        // What an earlier reading cut short left.
+                        await rt.DropStagedAsync(id).ConfigureAwait(false);
+                    }
+
+                    await rt.StagePeerTitlesAsync(id, reading, page).ConfigureAwait(false);
+                }, ct).ConfigureAwait(false);
+                staged = true;
+                onStaged();
             }
             else
             {
-                await _store.UpdateAsync(async tx =>
+                // A page that would take what is kept past the bound isn't
+                // kept: its Update is undone.
+                try
                 {
-                    if (page.Count > 0)
+                    await _store.UpdateAsync(async tx =>
                     {
-                        await tx.PutPeerTitlesAsync(id, reading, page).ConfigureAwait(false);
-                    }
+                        if (page.Count > 0)
+                        {
+                            await tx.PutPeerTitlesAsync(id, reading, page).ConfigureAwait(false);
+                        }
 
-                    if (gone.Count > 0)
-                    {
-                        await tx.DropPeerTitlesAsync(id, gone).ConfigureAwait(false);
-                    }
-                }, ct).ConfigureAwait(false);
+                        if (gone.Count > 0)
+                        {
+                            await tx.DropPeerTitlesAsync(id, gone).ConfigureAwait(false);
+                        }
+
+                        if (tx is IReadingTx rt && page.Count > 0 &&
+                            await rt.CountPeerTitlesAsync(id).ConfigureAwait(false) > _cfg.MaxPeerTitles)
+                        {
+                            throw new OverBound();
+                        }
+                    }, ct).ConfigureAwait(false);
+                }
+                catch (OverBound)
+                {
+                    throw await TooManyAsync(id).ConfigureAwait(false);
+                }
             }
 
             if (string.IsNullOrEmpty(ans.Next) || string.CompareOrdinal(ans.Next, after) <= 0)
@@ -642,7 +800,12 @@ public sealed partial class MsfpEngine
         await _store.UpdateAsync(async tx =>
         {
             var q = await tx.PeerAsync(id).ConfigureAwait(false) ?? throw new MsfpException(MsfpError.NotFound);
-            if (!changes)
+            if (!changes && staging)
+            {
+                // A whole list of no page staged is an empty one.
+                await ((IReadingTx)tx).CommitReadingAsync(id, reading).ConfigureAwait(false);
+            }
+            else if (!changes)
             {
                 foreach (var chunk in whole.Chunk(TitlesPage))
                 {
@@ -655,6 +818,11 @@ public sealed partial class MsfpEngine
             q.CatalogRead = new CatalogRead { Seq = seq, Wants = libs.Count > 0 ? [.. libs] : null };
             await tx.PutPeerAsync(q).ConfigureAwait(false);
         }, ct).ConfigureAwait(false);
+        if (!changes)
+        {
+            WholeRead(id, Now());
+        }
+
         return kept;
     }
 

@@ -56,6 +56,10 @@ internal sealed class Schedule
 
     // The peers in state theirs asked by PanelOpen, and when.
     public readonly Dictionary<string, DateTimeOffset> Asked = new(StringComparer.Ordinal);
+
+    // When each peer was last sent a hello for a signed 404 not-found,
+    // while this server can be called (NotFoundHello).
+    public readonly Dictionary<string, DateTimeOffset> NotFound = new(StringComparer.Ordinal);
 }
 
 public sealed partial class MsfpEngine
@@ -208,6 +212,37 @@ public sealed partial class MsfpEngine
         {
             _sched.Turns[id] = null;
         }
+    }
+
+    // Spaces the hellos a signed 404 not-found sends to one peer while this
+    // server can be called.
+    private static readonly TimeSpan NotFoundHelloEvery = TimeSpan.FromMinutes(1);
+
+    // Answers a peer's signed 404 not-found on a part's call: a hello goes
+    // at once (MSFP core section 9.2), as the peer may have ended the
+    // pairing, or not have heard yet that it was accepted. While this
+    // server can't be called, it is the next scheduled one; else one goes
+    // in the background, at most once a minute to each peer.
+    private void NotFoundHello(string id)
+    {
+        if (SaysUncallable())
+        {
+            HelloNow(id);
+            return;
+        }
+
+        var now = Now();
+        lock (_sched)
+        {
+            if (_sched.NotFound.TryGetValue(id, out var last) && now - last < NotFoundHelloEvery && now >= last)
+            {
+                return;
+            }
+
+            _sched.NotFound[id] = now;
+        }
+
+        Background(ct => QuietCheckAsync(id, ct));
     }
 
     // Has every scheduled hello go at the next run: this server now names

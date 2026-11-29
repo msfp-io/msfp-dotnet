@@ -700,13 +700,7 @@ public sealed partial class MsfpEngine
 
         if (copies.Count == 0)
         {
-            // gone when it was sent to this peer and is no longer held for it
-            // (MSFP Media playing 2.2 step 3, base 4), else not-found: a peer
-            // never learns of a title it couldn't see.
-            IReadOnlyList<string> told = [];
-            await _store.ReadAsync(async tx => told = await tx.SentAsync(p.Id, [@in.Title]).ConfigureAwait(false), ct)
-                .ConfigureAwait(false);
-            return Answer.Refuse(told.Count > 0 ? ProblemType.Gone : ProblemType.NotFound);
+            return await NotHeldAsync(p, @in.Title, ct).ConfigureAwait(false);
         }
 
         // 4. The copy (the one versionId names, else the first, the host's
@@ -822,15 +816,17 @@ public sealed partial class MsfpEngine
             _ => method,
         };
 
-        // 8. The host starts it, admitted by the pool's limits first.
+        // 8. The host starts it, admitted by the pool's limits first. The cap
+        // of step 6 is a play's only; a download's speed is paced (section 6).
         CountSlot? slot = null;
         var purpose = @in.Purpose;
+        var startKbps = purpose == Playback.PurposePlay ? kbps : 0;
         var sr = new StartRequest
         {
             Copy = chosen.Handle, Title = @in.Title, AudioOnly = audioOnly, Purpose = purpose, Delivery = @in.Delivery,
             MediaType = @in.MediaType, Transcode = @in.Transcode, Served = served, AudioRenditions = @in.AudioRenditions,
             Parts = Math.Max(chosen.Copy.Parts ?? 1, 1), Peer = PeerRefOf(p), AudioTrack = audio, StartMs = start,
-            MaxBitrateKbps = kbps, Queue = queued, Replaces = old?.Handle ?? "",
+            MaxBitrateKbps = startKbps, Queue = queued, Replaces = old?.Handle ?? "",
             Admit = method =>
             {
                 if (slot is not null)
@@ -1240,25 +1236,14 @@ public sealed partial class MsfpEngine
             _plays.Expired = now;
             foreach (var pb in _plays.ById.Values)
             {
-                if (pb.Open > 0)
+                switch (DueEnding(pb, now))
                 {
-                    pb.Used = now;
-                }
-
-                var life = _cfg.LongestPlayback;
-                var l = Playback.Life(pb.Purpose);
-                if (l > TimeSpan.Zero && (pb.Purpose == Playback.PurposeDownload || l < life))
-                {
-                    life = l;
-                }
-
-                if (now - pb.Started >= life)
-                {
-                    tooLong.Add(pb);
-                }
-                else if (Playback.Idles(pb.Purpose) && now - pb.Used >= pb.Idle)
-                {
-                    expired.Add(pb);
+                    case EndReason.TooLong:
+                        tooLong.Add(pb);
+                        break;
+                    case EndReason.Expired:
+                        expired.Add(pb);
+                        break;
                 }
             }
 
@@ -1286,6 +1271,56 @@ public sealed partial class MsfpEngine
         {
             EndPlayback(pb, EndReason.Expired);
         }
+    }
+
+    // How a live playback ends now, null when it doesn't: past its life
+    // (TooLong), or with neither progress nor a media request for its idle
+    // limit (Expired; an open response counts as use, and a download never
+    // idles). Under the lock of _plays.
+    private EndReason? DueEnding(LivePlayback pb, DateTimeOffset now)
+    {
+        if (pb.Open > 0)
+        {
+            pb.Used = now;
+        }
+
+        var life = _cfg.LongestPlayback;
+        var l = Playback.Life(pb.Purpose);
+        if (l > TimeSpan.Zero && (pb.Purpose == Playback.PurposeDownload || l < life))
+        {
+            life = l;
+        }
+
+        if (now - pb.Started >= life)
+        {
+            return EndReason.TooLong;
+        }
+
+        return Playback.Idles(pb.Purpose) && now - pb.Used >= pb.Idle ? EndReason.Expired : null;
+    }
+
+    // Ends a live playback whose ending is due, noticed at its use rather
+    // than by the sweep: the next request after the ending gets its
+    // refusal, even when the ending was noticed only then, and a progress
+    // doesn't revive it (MSFP Media playing 5). True when it ended.
+    private bool EndIfDue(LivePlayback pb)
+    {
+        EndReason? why = null;
+        lock (_plays)
+        {
+            if (_plays.ById.TryGetValue(pb.Id, out var live) && live == pb)
+            {
+                why = DueEnding(pb, Now());
+            }
+        }
+
+        if (why is not { } w)
+        {
+            return false;
+        }
+
+        EndPlayback(pb, w);
+        return true;
     }
 
     // Notes a playback's use: a progress, a media request.
@@ -1352,6 +1387,11 @@ public sealed partial class MsfpEngine
             r = Playback.ReadReport(call, req.Body, now);
             PlaybackState state;
             (state, pb) = PlayState(p.Id, r.Id);
+            if (pb is not null && EndIfDue(pb))
+            {
+                (state, pb) = PlayState(p.Id, r.Id);
+            }
+
             outcome = state.Apply(call, r, now);
         }
         catch (PlayRefusal e)

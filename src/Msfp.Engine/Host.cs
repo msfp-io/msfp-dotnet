@@ -265,6 +265,46 @@ public interface IDownloadsTx
 }
 
 /// <summary>
+/// What a transaction implements, besides <see cref="IStoreTx"/>, to keep
+/// a whole-list reading's pages in storage as they come, apart from the
+/// peer's titles, rather than in memory until its last page (MSFP Media
+/// listing 3.2: a whole-list reading that fails halfway changes nothing),
+/// and to count what is kept of a peer, so that its titles stay within
+/// <see cref="MsfpConfig.MaxPeerTitles"/>. The shipped stores implement it;
+/// without it, a whole list is held in memory until its last page, and what
+/// a changes reading adds is bounded only by the whole reading that comes
+/// at least daily.
+/// </summary>
+public interface IReadingTx
+{
+    /// <summary>
+    /// Keeps a page of a whole-list reading, marked with it, apart: the
+    /// peer's titles stay as they are until <see cref="CommitReadingAsync"/>.
+    /// </summary>
+    /// <param name="peer">The peer's ID.</param>
+    /// <param name="reading">The reading.</param>
+    /// <param name="titles">The titles.</param>
+    ValueTask StagePeerTitlesAsync(string peer, long reading, IReadOnlyList<Title> titles);
+
+    /// <summary>
+    /// Ends a whole-list reading: the titles staged with it become the peer's
+    /// titles, every other is dropped (as PutPeerTitlesAsync then
+    /// EndReadingAsync would), and nothing stays staged.
+    /// </summary>
+    /// <param name="peer">The peer's ID.</param>
+    /// <param name="reading">The reading.</param>
+    ValueTask CommitReadingAsync(string peer, long reading);
+
+    /// <summary>Drops what is staged of a peer, of any reading: one that failed, or was cut by a restart.</summary>
+    /// <param name="peer">The peer's ID.</param>
+    ValueTask DropStagedAsync(string peer);
+
+    /// <summary>How many titles are kept of a peer.</summary>
+    /// <param name="peer">The peer's ID.</param>
+    ValueTask<int> CountPeerTitlesAsync(string peer);
+}
+
+/// <summary>
 /// What a transaction implements, besides <see cref="IStoreTx"/>, when the
 /// engine keeps the change log of the host's own catalog (an ICatalog
 /// without <see cref="IChangeLog"/>, host.md section 2). The shipped stores
@@ -529,6 +569,24 @@ public interface IResponseSink
     /// <param name="data">The bytes.</param>
     /// <param name="ct">Cancels.</param>
     ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken ct);
+}
+
+/// <summary>
+/// What an <see cref="IResponseSink"/> implements besides to carry the
+/// headers every media answer carries (MSFP Media fetching 3),
+/// <see cref="MsfpEngine.MediaHeaders"/>: X-Content-Type-Options: nosniff
+/// and Content-Security-Policy: sandbox; default-src 'none', so that
+/// nothing relayed or served is guessed another type nor runs in a browser.
+/// The engine gives them through it before Start, in
+/// <see cref="MsfpEngine.FetchAsync"/> and under a ticket of the stream
+/// route. A host whose sink doesn't implement it sets them itself.
+/// </summary>
+public interface IHeaderSink
+{
+    /// <summary>Sets a header of the answer.</summary>
+    /// <param name="name">The header's name.</param>
+    /// <param name="value">Its value.</param>
+    void SetHeader(string name, string value);
 }
 
 /// <summary>

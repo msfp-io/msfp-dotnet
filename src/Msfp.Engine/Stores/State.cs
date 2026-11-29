@@ -105,6 +105,12 @@ internal sealed class Catalog
 
     [JsonPropertyName("sent")]
     public Dictionary<string, bool> Sent { get; set; } = new(StringComparer.Ordinal);
+
+    // The pages of a whole-list reading under way, apart from Titles until
+    // it ends (IReadingTx).
+    [JsonPropertyName("staged")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, Stored>? Staged { get; set; }
 }
 
 /// <summary>A peer's title: the reading it was last seen in, and the title as TitleJson writes it.</summary>

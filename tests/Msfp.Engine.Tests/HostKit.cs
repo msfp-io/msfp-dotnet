@@ -4,12 +4,17 @@ using Msfp.Protocol;
 namespace Msfp.Tests;
 
 /// <summary>An IResponseSink in memory (msfp-go's sink).</summary>
-internal sealed class MemorySink : IResponseSink, IETagSink
+internal sealed class MemorySink : IResponseSink, IETagSink, IHeaderSink
 {
     /// <summary>The ETag the engine gave, "" for none.</summary>
     public string ETag { get; private set; } = "";
 
     public void SetETag(string etag) => ETag = etag;
+
+    /// <summary>The headers the engine gave (IHeaderSink).</summary>
+    public Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public void SetHeader(string name, string value) => Headers[name] = value;
 
     public int Status { get; private set; }
 
@@ -402,7 +407,7 @@ internal sealed class FakeHost : ICatalog, IPlayback, IMedia, IImages, ILyrics
     // A queue entry's folder ("" for the playback's own stream).
     private static string EntryOf(MediaPath p) => p.Entry == 0 ? "" : $"queue/{p.Entry - 1}/";
 
-    private static string TypeOf(MediaPath p) => p.Kind switch
+    internal static string TypeOf(MediaPath p) => p.Kind switch
     {
         MediaKind.Master or MediaKind.Playlist => "application/vnd.apple.mpegurl",
         MediaKind.Subtitles => "text/vtt; charset=utf-8",
@@ -439,7 +444,7 @@ internal sealed class FakeHost : ICatalog, IPlayback, IMedia, IImages, ILyrics
     }
 
     // Answers body, or the range of it asked.
-    private static async ValueTask ServeBytesAsync(byte[] body, ByteRange? range, IResponseSink output, string contentType, CancellationToken ct)
+    internal static async ValueTask ServeBytesAsync(byte[] body, ByteRange? range, IResponseSink output, string contentType, CancellationToken ct)
     {
         long size = body.Length;
         if (range is null)
@@ -599,6 +604,7 @@ internal static class HostKit
             headers.Add(new("Allow", "GET"));
         }
 
+        headers.AddRange(sink.Headers);
         return new MsfpResponse { Status = sink.Status, Headers = headers, Body = sink.Body };
     }
 

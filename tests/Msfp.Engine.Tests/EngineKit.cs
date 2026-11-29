@@ -308,7 +308,12 @@ internal sealed class Network : HttpMessageHandler
         var output = new HttpResponseMessage((HttpStatusCode)res.Status) { Content = new ByteArrayContent(res.Body.ToArray()) };
         foreach (var (k, v) in res.Headers)
         {
-            if (k.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+            if (k.Equals("X-Test-No-Length", StringComparison.OrdinalIgnoreCase))
+            {
+                // An answer without a Content-Length, as a chunked one.
+                output.Content.Headers.ContentLength = null;
+            }
+            else if (k.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
             {
                 output.Content.Headers.ContentLength = long.Parse(v, System.Globalization.CultureInfo.InvariantCulture);
             }

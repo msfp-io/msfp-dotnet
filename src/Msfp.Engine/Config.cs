@@ -182,6 +182,15 @@ public sealed record MsfpConfig
     /// </summary>
     public TimeSpan SyncEvery { get; init; }
 
+    /// <summary>
+    /// Bounds the titles kept of each peer: a reading that would keep more
+    /// fails, and the next one is whole. 1,000,000 by default and at most
+    /// (MSFP Media listing 2.2). What is kept is counted with a store whose
+    /// transactions implement <see cref="IReadingTx"/>; with another, a
+    /// reading's own titles only.
+    /// </summary>
+    public int MaxPeerTitles { get; init; }
+
     /// <summary>The configuration with the members the host left out filled.</summary>
     internal MsfpConfig WithDefaults() => this with
     {
@@ -196,6 +205,7 @@ public sealed record MsfpConfig
             ? ProgressSeconds
             : Protocol.Playback.DefaultProgressSeconds,
         SyncEvery = SyncEvery > TimeSpan.Zero ? SyncEvery : TimeSpan.FromMinutes(30),
+        MaxPeerTitles = MaxPeerTitles is > 0 and <= MsfpEngine.MostPeerTitles ? MaxPeerTitles : MsfpEngine.MostPeerTitles,
         Limits = (Limits ?? new CallLimits()).WithDefaults(),
     };
 }

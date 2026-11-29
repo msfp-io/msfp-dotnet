@@ -539,7 +539,7 @@ public sealed partial class MsfpEngine
             case not 200:
                 if (r.Status == 404)
                 {
-                    HelloNow(p.Id);
+                    NotFoundHello(p.Id);
                 }
 
                 throw new MsfpException(MsfpError.NotPlayable, "refused", Problems.RefusalError(r.Status, r.Problem ?? ""));

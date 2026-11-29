@@ -507,8 +507,10 @@ public sealed record StartRequest
     public long StartMs { get; init; }
 
     /// <summary>
-    /// The cap in effect for a play, 0 for none. A download's speed is the
-    /// engine's to pace (downloadKbps).
+    /// The cap in effect for a play (MSFP Media playing 2.2 step 6), 0 for
+    /// none and always 0 for a download or a scan: a download's speed is the
+    /// engine's to pace (downloadKbps), and a transcode's own maxBitrateKbps
+    /// is in Transcode.
     /// </summary>
     public int MaxBitrateKbps { get; init; }
 

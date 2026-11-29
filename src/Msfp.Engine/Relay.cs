@@ -21,8 +21,25 @@ public sealed partial class MsfpEngine
 
     private readonly Slots _relaySlots = new(FetchesPerPlayback, FetchesPerPlayback, FetchWait);
     private readonly Slots _peerRelaySlots = new(FetchesPerPeer, FetchesPerPeer, FetchWait);
-    private readonly SemaphoreSlim _smallGate = new(4, 4);
-    private readonly SemaphoreSlim _sheetGate = new(4, 4);
+    private readonly SemaphoreSlim _smallGate = new(SmallReads, SmallReads);
+    private readonly SemaphoreSlim _sheetGate = new(SmallReads, SmallReads);
+
+    // How many of each gate's 4 a peer may hold at once: one peer's slow
+    // answers never hold the whole server's.
+    private const int SmallReads = 4;
+    private const int SmallPerPeer = 2;
+    private readonly Slots _peerSmall = new(SmallPerPeer, 2 * SmallReads, FetchWait);
+    private readonly Slots _peerSheet = new(SmallPerPeer, 2 * SmallReads, FetchWait);
+
+    // The pace a peer's bodies are read at, once their headers came: a small
+    // read (read whole) is cut when, after SmallGrace, it came slower than
+    // SmallMinRate bytes a second; a read of media (the file, a segment) when
+    // a read of it waits for the peer longer than MediaIdle. A segment is cut
+    // at SegmentCap. Settable, for the tests.
+    internal TimeSpan SmallGrace { get; set; } = TimeSpan.FromSeconds(5);
+    internal long SmallMinRate { get; set; } = 64 << 10;
+    internal TimeSpan MediaIdle { get; set; } = TimeSpan.FromSeconds(30);
+    internal long SegmentCap { get; set; } = 256 << 20;
 
     [GeneratedRegex(@"^bytes ([0-9]{1,15})-([0-9]{1,15})/([0-9]{1,15}|\*)\z")]
     private static partial Regex ContentRangeRe();
@@ -53,6 +70,7 @@ public sealed partial class MsfpEngine
         ArgumentNullException.ThrowIfNull(output);
         range ??= "";
         var rm = LiveRemote(id) ?? throw new MsfpException(MsfpError.NotFound);
+        SetMediaHeaders(output);
         if (path.Kind == MediaKind.Segment && IsPlaylist(rm, path.Entry, path.Name))
         {
             path = path with { Kind = MediaKind.Playlist };
@@ -107,8 +125,12 @@ public sealed partial class MsfpEngine
             try
             {
                 SemaphoreSlim? gate = null;
+                Action? freeShare = null;
                 if (!media)
                 {
+                    // The peer's share of the gate first: one peer never holds it all.
+                    var share = path.Kind == MediaKind.Sheet ? _peerSheet : _peerSmall;
+                    freeShare = await share.TakeAsync(rm.Peer, token).ConfigureAwait(false) ?? throw new MsfpException(MsfpError.ServerBusy);
                     gate = path.Kind == MediaKind.Sheet ? _sheetGate : _smallGate;
                     try
                     {
@@ -116,6 +138,7 @@ public sealed partial class MsfpEngine
                     }
                     catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                     {
+                        freeShare();
                         throw new MsfpException(MsfpError.ServerBusy);
                     }
                 }
@@ -127,6 +150,7 @@ public sealed partial class MsfpEngine
                 finally
                 {
                     gate?.Release();
+                    freeShare?.Invoke();
                 }
             }
             finally
@@ -180,17 +204,22 @@ public sealed partial class MsfpEngine
                     throw new MsfpException(MsfpError.NotFound);
             }
 
+            // The body read at a pace: media never waited for long, a small
+            // read never dragged out.
+            Stream Watch(Stream body) => media
+                ? new WatchedBody(body, MediaIdle, 0, TimeSpan.Zero)
+                : new WatchedBody(body, TimeSpan.Zero, SmallMinRate, SmallGrace);
             if (path.Kind == MediaKind.File)
             {
-                await RelayFileAsync(rm, path.Entry, res, headers, range, want, output, ct).ConfigureAwait(false);
+                await RelayFileAsync(rm, path.Entry, res, headers, range, want, output, Watch, ct).ConfigureAwait(false);
             }
             else if (media)
             {
-                await RelayMediaAsync(rm, res, headers, want, output, ct).ConfigureAwait(false);
+                await RelayMediaAsync(rm, res, headers, want, output, Watch, ct).ConfigureAwait(false);
             }
             else
             {
-                await RelaySmallAsync(rm, path, res, output, ct).ConfigureAwait(false);
+                await RelaySmallAsync(rm, path, res, output, Watch, ct).ConfigureAwait(false);
             }
         }
     }
@@ -371,7 +400,7 @@ public sealed partial class MsfpEngine
     // from the first answer when the catalog didn't give them), a 206 only
     // for the range asked, never more than its length.
     private async Task RelayFileAsync(RemotePlay rm, int entry, HttpResponseMessage res, ResponseHeaders headers, string range, ByteRange want,
-        IResponseSink output, CancellationToken ct)
+        IResponseSink output, Func<Stream, Stream> watch, CancellationToken ct)
     {
         RemoteStream ent;
         lock (_remotes)
@@ -444,7 +473,7 @@ public sealed partial class MsfpEngine
         (output as IETagSink)?.SetETag(ent.Etag);
         // The copy's own mediaType, from the catalog (MSFP Media fetching 3).
         output.Start(status, Media.RelayFileType(ent.MediaType), length, contentRange);
-        await using var body = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await using var body = watch(await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false));
         try
         {
             var buffer = new byte[64 << 10];
@@ -475,7 +504,7 @@ public sealed partial class MsfpEngine
     // length, never a playlist under a media name, its type kept only when it
     // is a plain video/ or audio/ one.
     private async Task RelayMediaAsync(RemotePlay rm, HttpResponseMessage res, ResponseHeaders headers, ByteRange want, IResponseSink output,
-        CancellationToken ct)
+        Func<Stream, Stream> watch, CancellationToken ct)
     {
         var status = (int)res.StatusCode;
         var length = res.Content.Headers.ContentLength ?? -1;
@@ -495,7 +524,13 @@ public sealed partial class MsfpEngine
             throw new MsfpException(MsfpError.NotFound);
         }
 
-        await using var body = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        if (length > SegmentCap)
+        {
+            _log.LogInformation("msfp: a peer's segment was over 256 MiB: {Peer}", rm.Peer);
+            throw new MsfpException(MsfpError.NotFound);
+        }
+
+        await using var body = watch(await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false));
         // Players read a playlist by what it holds: none passes unchecked.
         var head = new byte[512];
         var got = 0;
@@ -518,7 +553,8 @@ public sealed partial class MsfpEngine
 
         var contentType = Playback.RelayedMediaType(headers.GetValues("Content-Type").FirstOrDefault());
         output.Start(status, contentType, length, contentRange);
-        var left = length >= 0 ? length : long.MaxValue;
+        // Without a length, a segment is cut at SegmentCap.
+        var left = length >= 0 ? length : SegmentCap;
         try
         {
             var first = (int)Math.Min(got, left);
@@ -540,6 +576,11 @@ public sealed partial class MsfpEngine
                 await output.WriteAsync(buffer.AsMemory(0, n), ct).ConfigureAwait(false);
                 left -= n;
             }
+
+            if (length < 0 && left == 0 && await body.ReadAsync(buffer.AsMemory(0, 1), ct).ConfigureAwait(false) > 0)
+            {
+                throw new IOException("msfp: a relayed segment was cut at 256 MiB");
+            }
         }
         catch (Exception e) when (e is IOException or HttpRequestException or OperationCanceledException && !rm.Ended.IsCancellationRequested)
         {
@@ -555,7 +596,8 @@ public sealed partial class MsfpEngine
     // complete, their renditions the playback's audio tracks; WebVTT and ASS
     // rebuilt; PGS checked; fonts checked; sheets checked and re-encoded
     // (MSFP Media fetching 3.1, MSFP Media video 6.2 to 6.6).
-    private async Task RelaySmallAsync(RemotePlay rm, MediaPath path, HttpResponseMessage res, IResponseSink output, CancellationToken ct)
+    private async Task RelaySmallAsync(RemotePlay rm, MediaPath path, HttpResponseMessage res, IResponseSink output, Func<Stream, Stream> watch,
+        CancellationToken ct)
     {
         var limit = Media.MaxPlaylist;
         Func<byte[], (byte[]? Body, string ContentType)>? rebuild = null;
@@ -577,7 +619,8 @@ public sealed partial class MsfpEngine
         byte[]? body;
         try
         {
-            body = await ReadAtMostAsync(await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false), limit, ct).ConfigureAwait(false);
+            await using var watched = watch(await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false));
+            body = await ReadAtMostAsync(watched, limit, ct).ConfigureAwait(false);
         }
         catch (Exception e) when (e is IOException or HttpRequestException)
         {
@@ -732,5 +775,158 @@ internal static class Jpeg
         }
 
         return null;
+    }
+}
+
+/// <summary>
+/// A peer's body read under watch: cut, its read failing with an
+/// IOException, when a read of it waits for the peer longer than idle
+/// (zero: never), or, with minRate, when after grace less than minRate bytes
+/// a second of it came. Time is the system's: it measures the network, not
+/// the engine's clock.
+/// </summary>
+internal sealed class WatchedBody : Stream
+{
+    private readonly Stream _inner;
+    private readonly TimeSpan _idle;
+    private readonly long _minRate;
+    private readonly TimeSpan _grace;
+    private readonly CancellationTokenSource _cut = new();
+    private readonly Timer _timer;
+    private readonly long _start = System.Diagnostics.Stopwatch.GetTimestamp();
+    private readonly object _lock = new();
+    private long _in; // when the read under way began; 0: none
+    private long _n;
+    private bool _ended; // read to its end, failed, or disposed: no more to watch
+
+    public WatchedBody(Stream inner, TimeSpan idle, long minRate, TimeSpan grace)
+    {
+        _inner = inner;
+        _idle = idle;
+        _minRate = minRate;
+        _grace = grace;
+        var every = TimeSpan.FromSeconds(1);
+        if (idle > TimeSpan.Zero)
+        {
+            every = TimeSpan.FromTicks(Math.Min(every.Ticks, idle.Ticks / 4));
+        }
+
+        if (minRate > 0)
+        {
+            every = TimeSpan.FromTicks(Math.Min(every.Ticks, grace.Ticks / 4));
+        }
+
+        every = TimeSpan.FromTicks(Math.Max(every.Ticks, TimeSpan.TicksPerMillisecond));
+        _timer = new Timer(_ => Check(), null, every, every);
+    }
+
+    private void Check()
+    {
+        lock (_lock)
+        {
+            if (_ended)
+            {
+                return;
+            }
+
+            var waited = _idle > TimeSpan.Zero && _in != 0 && System.Diagnostics.Stopwatch.GetElapsedTime(_in) > _idle;
+            var spent = System.Diagnostics.Stopwatch.GetElapsedTime(_start) - _grace;
+            var slow = _minRate > 0 && spent > TimeSpan.Zero && _n < _minRate * spent.TotalSeconds;
+            if (waited || slow)
+            {
+                _ended = true;
+                _cut.Cancel();
+            }
+        }
+    }
+
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        lock (_lock)
+        {
+            _in = System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+
+        var n = 0;
+        var failed = true;
+        try
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _cut.Token);
+            n = await _inner.ReadAsync(buffer, linked.Token).ConfigureAwait(false);
+            failed = false;
+            return n;
+        }
+        catch (OperationCanceledException e) when (_cut.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new IOException("msfp: a peer's body came too slowly, or stopped", e);
+        }
+        finally
+        {
+            lock (_lock)
+            {
+                _in = 0;
+                _n += n;
+                _ended |= failed || n == 0;
+            }
+        }
+    }
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+        ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
+
+    public override bool CanRead => true;
+
+    public override bool CanSeek => false;
+
+    public override bool CanWrite => false;
+
+    public override long Length => throw new NotSupportedException();
+
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    public override void Flush()
+    {
+    }
+
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            lock (_lock)
+            {
+                _ended = true;
+            }
+
+            _timer.Dispose();
+            _inner.Dispose();
+            _cut.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        lock (_lock)
+        {
+            _ended = true;
+        }
+
+        await _timer.DisposeAsync().ConfigureAwait(false);
+        await _inner.DisposeAsync().ConfigureAwait(false);
+        _cut.Dispose();
+        GC.SuppressFinalize(this);
     }
 }

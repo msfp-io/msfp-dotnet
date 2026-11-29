@@ -31,6 +31,34 @@ public enum StreamOutcome
 /// What an <see cref="IResponseSink"/> answer was, kept in memory up to a
 /// bound: for a playlist the engine checks before it goes.
 /// </summary>
+public sealed partial class MsfpEngine
+{
+    /// <summary>
+    /// The headers every media answer carries, relayed or served under a
+    /// ticket (MSFP Media fetching 3): its type never guessed, nothing in it
+    /// run, whatever a peer put in it. The engine gives them to a sink that
+    /// implements <see cref="IHeaderSink"/>; a host with another sets them
+    /// itself.
+    /// </summary>
+    public static IReadOnlyList<KeyValuePair<string, string>> MediaHeaders { get; } =
+    [
+        new("X-Content-Type-Options", "nosniff"),
+        new("Content-Security-Policy", "sandbox; default-src 'none'"),
+    ];
+
+    // Gives MediaHeaders to a sink that takes headers.
+    private static void SetMediaHeaders(IResponseSink output)
+    {
+        if (output is IHeaderSink h)
+        {
+            foreach (var (k, v) in MediaHeaders)
+            {
+                h.SetHeader(k, v);
+            }
+        }
+    }
+}
+
 internal sealed class BoundedSink(int max) : IResponseSink
 {
     public bool Started { get; private set; }
@@ -299,6 +327,13 @@ public sealed partial class MsfpEngine
             _plays.ByTicket.TryGetValue(hash, out pb);
         }
 
+        if (pb is not null && EndIfDue(pb))
+        {
+            // Past its idle limit or its life: ended now, its ticket works no
+            // more (MSFP Media playing 5).
+            pb = null;
+        }
+
         if (pb is null)
         {
             // A ticket of the host's own people, or one that ended: the
@@ -311,6 +346,7 @@ public sealed partial class MsfpEngine
             return other;
         }
 
+        SetMediaHeaders(output);
         if (!PlainMediaRequest(request) || !MediaPathOf(name, pb, out var media) || _cfg.Media is null ||
             !await PlayAllowedAsync(pb, ct).ConfigureAwait(false))
         {

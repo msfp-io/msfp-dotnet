@@ -503,11 +503,13 @@ internal sealed class AspNetHeaders(IHeaderDictionary headers) : IHeaderReader
 /// An answer of the engine's media written on ASP.NET Core's response: the
 /// status and only the headers MSFP needs, no content coding.
 /// </summary>
-internal sealed class AspNetSink(HttpResponse response) : IResponseSink, IETagSink
+internal sealed class AspNetSink(HttpResponse response) : IResponseSink, IETagSink, IHeaderSink
 {
     private string _etag = "";
 
     public void SetETag(string etag) => _etag = etag;
+
+    public void SetHeader(string name, string value) => response.Headers[name] = value;
 
     public void Start(int status, string contentType, long length, string contentRange)
     {

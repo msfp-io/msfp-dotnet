@@ -82,28 +82,29 @@ public sealed partial class MsfpEngine
     // The host's title of that key whose image the peer may be given now: a
     // local film, series, artist or album, of a content part on with it, in
     // a library whose local titles it is shared, sent to it as it would be
-    // in titles, with its image shared; null for none.
-    private async Task<Title?> SharedImageAsync(PeerRecord p, string key, CancellationToken ct)
+    // in titles, with its image shared; null for none. Held says whether the
+    // title is sent to the peer now, with its image or not.
+    private async Task<(Title? Title, bool Held)> SharedImageAsync(PeerRecord p, string key, CancellationToken ct)
     {
         if (_cfg.Catalog is not IImages || p.State != PeerState.Paired || p.Suspended is not null)
         {
-            return null;
+            return (null, false);
         }
 
         var local = LocalOffered(p);
         var libs = Offered(p).Where(local.Contains).Order(StringComparer.Ordinal).ToList();
         if (await HostTitleAsync(key, libs, ct).ConfigureAwait(false) is not { } t)
         {
-            return null;
+            return (null, false);
         }
 
         var raw = await (await SenderForAsync(p, libs, ct).ConfigureAwait(false)).TitleAsync(t).ConfigureAwait(false);
         if (raw is null)
         {
-            return null;
+            return (null, false);
         }
 
-        return JsonNode.Parse(raw)?["image"] is JsonValue v && v.TryGetValue<bool>(out var image) && image ? t : null;
+        return (JsonNode.Parse(raw)?["image"] is JsonValue v && v.TryGetValue<bool>(out var image) && image ? t : null, true);
     }
 
     // Answers a paired peer's image call (MSFP Media listing 4.4): a ticket of
@@ -127,10 +128,14 @@ public sealed partial class MsfpEngine
         {
         }
 
-        Title? shared;
+        Title? shared = null;
+        var held = false;
         try
         {
-            shared = key is null ? null : await SharedImageAsync(p, key, ct).ConfigureAwait(false);
+            if (key is not null)
+            {
+                (shared, held) = await SharedImageAsync(p, key, ct).ConfigureAwait(false);
+            }
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
@@ -139,7 +144,18 @@ public sealed partial class MsfpEngine
         }
 
         bool On(string part) => this.On(p, Versions.PartCatalog) && this.On(p, Versions.PartMedia) && this.On(p, part);
-        var (title, status, problem) = CatalogRules.CheckImageRequest(On, req.Body, k => k == key && shared is not null);
+        string? asked = null;
+        var (title, status, problem) = CatalogRules.CheckImageRequest(On, req.Body, k =>
+        {
+            asked = k;
+            return k == key && shared is not null;
+        });
+        if (status == 404 && problem == ProblemType.NotFound && asked is not null && asked == key && !held)
+        {
+            // A title no longer sent to it: gone if it was (MSFP Media base 4).
+            return await NotHeldAsync(p, asked, ct).ConfigureAwait(false);
+        }
+
         if (status != 200)
         {
             return Answer.Refuse(problem);
@@ -168,6 +184,7 @@ public sealed partial class MsfpEngine
             return refused;
         }
 
+        SetMediaHeaders(output);
         if (it.Kind == TicketPreviews)
         {
             return await ServePreviewSheetAsync(request, it, name, output, ct).ConfigureAwait(false);
@@ -192,7 +209,7 @@ public sealed partial class MsfpEngine
         // ticket works no more (MSFP Media fetching 4.2).
         try
         {
-            if (await SharedImageAsync(p, it.Key, ct).ConfigureAwait(false) is null)
+            if ((await SharedImageAsync(p, it.Key, ct).ConfigureAwait(false)).Title is null)
             {
                 return StreamOutcome.NotFound;
             }
