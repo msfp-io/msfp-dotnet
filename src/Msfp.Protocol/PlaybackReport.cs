@@ -29,7 +29,8 @@ public static partial class Playback
     /// that isn't a playback ID, positionMs out of 0 to
     /// <see cref="MaxPositionMs"/>, at not an integer
     /// from now − <see cref="AtBefore"/> to now + <see cref="AtAfter"/> (Unix
-    /// seconds), a title that isn't a string, and for progress a paused
+    /// seconds), a title that isn't a string or is empty (malformed,
+    /// before the playback's state), and for progress a paused
     /// that isn't a boolean (MSFP Media playing 3). Whether title is the
     /// playback's is <see cref="PlaybackState.Apply"/>'s. Unknown members
     /// (paused in a stop among them) are ignored.
@@ -69,6 +70,12 @@ public static partial class Playback
             atSaid = true;
         }
 
+        var title = Text(o, "title");
+        if (title is { Length: 0 })
+        {
+            throw BadPlay("title is empty"); // a malformed body, before the playback's state (MSFP Media playing 3)
+        }
+
         return new PlayReport
         {
             Id = id,
@@ -76,7 +83,7 @@ public static partial class Playback
             HasPosition = hasPosition,
             At = at,
             AtSaid = atSaid,
-            Title = Text(o, "title") ?? "",
+            Title = title ?? "",
             TitleSaid = o.ContainsKey("title"),
             Paused = call == CallProgress && (Boolean(o, "paused") ?? false),
         };

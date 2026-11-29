@@ -146,6 +146,23 @@
   called did.
 - `Problems.Meaning` reads a `500` on play as not playable (MSFP Media
   base 4, playing 2.5).
+- A copy with no audio track carries its video alone (MSFP Media playing
+  2.7): a transcode's audio targets are ignored (an unknown codec too)
+  and dropped from what is served, a transcode with `videoCodec` `copy`
+  converts nothing and takes no transcode, and the baseline has no audio
+  (`BaselinePlan.Audio` is ""): H.264 within it is a remux. Before, these
+  were refused `target-refused` or `server-busy`, or transcoded. The
+  master playlist's `CODECS` and `BANDWIDTH` of such a copy are filled
+  from its video alone.
+- A copy whose `durationMs` is 0 has an unknown rate, never within a cap
+  (MSFP Media video 3.2, playing 2.2 step 7): a play's `file` or `remux`
+  under a cap is refused `409 delivery-refused`, and the baseline
+  converts its picture. Before, it counted as within.
+- An empty `title` in `progress` or `stop` is refused `400
+  invalid-request`, before the playback's state (MSFP Media playing 3
+  and 4).
+- `gone` keys are kept up to 256 bytes of UTF-8 (MSFP Media listing
+  3.3), as title keys, rather than 128 UTF-16 characters; as msfp-go.
 
 ### Changed
 - `GroupState.Members`, `Banned`, `Reasons`, `WasBanned` and `Excluded`
@@ -171,6 +188,9 @@
 - The engine asks its group members' keys only on `group-pair`, and
   live codes only on `pair`: other calls from keys it doesn't know are
   never heard.
+- `PlayRequest.TargetsServed(bool, bool)` and
+  `TranscodeTargets.WithBaseline(bool, bool)`: the targets served of a
+  copy that may have no audio track, its audio targets then dropped.
 
 ## v0.10.2-preview (2026-11-29): groups: events and answers only from their own member
 

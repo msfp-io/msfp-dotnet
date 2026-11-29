@@ -62,7 +62,9 @@ internal static partial class MasterPlaylist
             codecs.Add(track.Codecs);
         }
 
-        var codecsKnown = (v is null || (videoCopied && !string.IsNullOrEmpty(v.Codecs))) && audioCopied && !string.IsNullOrEmpty(track?.Codecs);
+        // A copy with no audio track has its video alone (MSFP Media playing 2.7).
+        var codecsKnown = (v is null || (videoCopied && !string.IsNullOrEmpty(v.Codecs))) &&
+            (track is null || (audioCopied && !string.IsNullOrEmpty(track.Codecs))) && codecs.Count > 0;
         var rangeKept = v is not null && (videoCopied || f.Served.Transcode is { Range: Names.RangeKeep });
         var videoRange = rangeKept ? v!.Colour?.Transfer switch
         {
@@ -77,7 +79,7 @@ internal static partial class MasterPlaylist
         }
 
         long bandwidth = 0;
-        if ((v is null || videoCopied) && audioCopied && f.Copy.DurationMs > 0 && f.Copy.AudioTracks.Count <= 1)
+        if ((v is null || videoCopied) && (track is null || audioCopied) && f.Copy.DurationMs > 0 && f.Copy.AudioTracks.Count <= 1)
         {
             bandwidth = f.Copy.Size * 8 * 1000 / f.Copy.DurationMs;
         }

@@ -126,7 +126,7 @@ public sealed partial class MsfpEngine
                 var slash = r.MediaType.IndexOf('/', StringComparison.Ordinal);
                 return (new Served { Method = Playback.MethodRemux, Video = video, Audio = Names.Copy, Segments = r.MediaType[(slash + 1)..] }, null);
             case Playback.DeliveryTranscode:
-                var t = r.TargetsServed(hasVideo)!;
+                var t = r.TargetsServed(hasVideo, c.AudioTracks.Any(a => a.Id == audio))!;
                 return (new Served
                 {
                     Method = Playback.MethodTranscode, Video = t.VideoCodec, Audio = t.AudioCodec, Transcode = t,

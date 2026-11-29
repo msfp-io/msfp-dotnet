@@ -511,7 +511,7 @@ public sealed class PlayRefusal : Exception
 /// <summary>
 /// A play's transcode object (MSFP Media playing 2.7, MSFP Media video 5.1):
 /// each target left out ("" or 0) takes the baseline's value
-/// (<see cref="WithBaseline"/>).
+/// (<see cref="WithBaseline(bool, bool)"/>).
 /// </summary>
 public sealed record TranscodeTargets
 {
@@ -551,18 +551,25 @@ public sealed record TranscodeTargets
     /// false, a track or a theme song), the video targets are ignored:
     /// dropped.
     /// </summary>
-    public TranscodeTargets WithBaseline(bool hasVideo)
+    public TranscodeTargets WithBaseline(bool hasVideo) => WithBaseline(hasVideo, hasAudio: true);
+
+    /// <summary>
+    /// <see cref="WithBaseline(bool)"/> for a copy that may have no audio
+    /// track (<paramref name="hasAudio"/> false): its audio targets are then
+    /// ignored, dropped (MSFP Media playing 2.7).
+    /// </summary>
+    public TranscodeTargets WithBaseline(bool hasVideo, bool hasAudio)
     {
         var videoCopy = hasVideo && VideoCodec == Names.Copy;
-        var audioCopy = AudioCodec == Names.Copy;
+        var audioCopy = hasAudio && AudioCodec == Names.Copy;
         return this with
         {
             VideoCodec = !hasVideo ? "" : VideoCodec.Length > 0 ? VideoCodec : Names.BaselineVideoCodec,
             MaxHeight = hasVideo && !videoCopy ? MaxHeight : 0,
             Range = !hasVideo || videoCopy ? "" : Range.Length > 0 ? Range : Names.RangeSdr,
             BurnSubtitle = hasVideo ? BurnSubtitle : "",
-            AudioCodec = AudioCodec.Length > 0 ? AudioCodec : Names.BaselineAudioCodec,
-            AudioChannels = audioCopy ? 0 : AudioChannels != 0 ? AudioChannels : Names.BaselineChannels,
+            AudioCodec = !hasAudio ? "" : AudioCodec.Length > 0 ? AudioCodec : Names.BaselineAudioCodec,
+            AudioChannels = !hasAudio || audioCopy ? 0 : AudioChannels != 0 ? AudioChannels : Names.BaselineChannels,
         };
     }
 
@@ -613,12 +620,21 @@ public sealed record PlayRequest
     /// <summary>
     /// What a delivery transcode converts to (MSFP Media playing 2.7): the
     /// request's targets, a transcode object left out included, those left
-    /// out taking the baseline's values (<see cref="TranscodeTargets.WithBaseline"/>);
+    /// out taking the baseline's values (<see cref="TranscodeTargets.WithBaseline(bool, bool)"/>);
     /// null for any other delivery.
     /// </summary>
     /// <param name="hasVideo">Whether the copy has video (false for a track, or a theme song).</param>
-    public TranscodeTargets? TargetsServed(bool hasVideo) =>
-        Delivery == Playback.DeliveryTranscode ? (Transcode ?? new TranscodeTargets()).WithBaseline(hasVideo) : null;
+    public TranscodeTargets? TargetsServed(bool hasVideo) => TargetsServed(hasVideo, hasAudio: true);
+
+    /// <summary>
+    /// <see cref="TargetsServed(bool)"/> for a copy that may have no audio
+    /// track (<paramref name="hasAudio"/> false): its audio targets are then
+    /// ignored, dropped (MSFP Media playing 2.7).
+    /// </summary>
+    /// <param name="hasVideo">Whether the copy has video.</param>
+    /// <param name="hasAudio">Whether the copy has the audio track played.</param>
+    public TranscodeTargets? TargetsServed(bool hasVideo, bool hasAudio) =>
+        Delivery == Playback.DeliveryTranscode ? (Transcode ?? new TranscodeTargets()).WithBaseline(hasVideo, hasAudio) : null;
 
     /// <summary>The bitrate cap asked, in kbit/s; 0 for none.</summary>
     public int MaxBitrateKbps { get; init; }

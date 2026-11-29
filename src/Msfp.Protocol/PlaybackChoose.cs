@@ -58,7 +58,10 @@ public static partial class Playback
     /// file of a copy of several parts (whatever the purpose); file or remux
     /// of a play whose copy's overall rate (size × 8 / durationMs) is above
     /// <paramref name="capKbps"/> (<see cref="PlayRequest.BitrateCap"/>, 0:
-    /// no cap). 409 target-refused, a target the source doesn't make: a
+    /// no cap), or unknown (durationMs 0: never within a cap, MSFP Media
+    /// video 3.2). A copy with no audio track carries its video alone: a
+    /// remux carries only its video, a transcode's audio targets are
+    /// ignored. 409 target-refused, a target the source doesn't make: a
     /// remux to a media type of another subtype than mp2t or mp4
     /// (<see cref="Names.RemuxSubtypes"/>), or of the wrong top-level type
     /// (video/… for a copy with video, audio/… for one without), or whose
@@ -85,6 +88,7 @@ public static partial class Playback
         static PlayRefusal RefuseTarget(string why) => new(409, ProblemTargetRefused, why);
         var hasVideo = copy.Video is not null;
         var audio = copy.AudioTracks.FirstOrDefault(a => a.Id == audioTrack);
+        var hasTrack = audio is not null; // a copy with no audio track carries its video alone
         if (request.Delivery.Length > 0 && request.Delivery is not (DeliveryFile or DeliveryRemux or DeliveryTranscode))
         {
             return Refuse("a delivery the source doesn't make");
@@ -114,14 +118,14 @@ public static partial class Playback
         if (request.Transcode is { } t)
         {
             var videoCopy = hasVideo && t.VideoCodec == Names.Copy;
-            var audioCopy = t.AudioCodec == Names.Copy;
+            var audioCopy = hasTrack && t.AudioCodec == Names.Copy;
             if (hasVideo && !videoCopy && t.VideoCodec.Length > 0 && makes?.VideoEncoders is { } ve &&
                 !ve.Contains(t.VideoCodec, StringComparer.Ordinal))
             {
                 return RefuseTarget("a video codec the source doesn't encode");
             }
 
-            if (!audioCopy && t.AudioCodec.Length > 0 && makes?.AudioEncoders is { } ae && !ae.Contains(t.AudioCodec, StringComparer.Ordinal))
+            if (hasTrack && !audioCopy && t.AudioCodec.Length > 0 && makes?.AudioEncoders is { } ae && !ae.Contains(t.AudioCodec, StringComparer.Ordinal))
             {
                 return RefuseTarget("an audio codec the source doesn't encode");
             }
@@ -160,8 +164,7 @@ public static partial class Playback
             return Refuse("a copy of several parts is never delivered as file");
         }
 
-        if (request.Delivery is DeliveryFile or DeliveryRemux && request.Purpose is PurposePlay or "" && capKbps > 0 &&
-            copy.Size * 8 > (long)capKbps * copy.DurationMs)
+        if (request.Delivery is DeliveryFile or DeliveryRemux && request.Purpose is PurposePlay or "" && OverCap(copy, capKbps))
         {
             return Refuse("the copy's overall rate is above the cap");
         }
@@ -185,7 +188,11 @@ public static partial class Playback
     /// at most 48 kHz. A fact the copy doesn't state isn't within. Above
     /// <paramref name="capKbps"/>, the copy's overall rate (size × 8 /
     /// durationMs) above the cap, the video (the audio, for a copy with no
-    /// video) is converted even when within: the cap wins.
+    /// video) is converted even when within: the cap wins; a copy whose
+    /// durationMs is 0 has an unknown rate, never within a cap (MSFP Media
+    /// video 3.2). A copy with no audio track has no audio to serve: its
+    /// <see cref="BaselinePlan.Audio"/> is "", and its video alone decides
+    /// the method.
     /// </summary>
     /// <param name="copy">The copy chosen.</param>
     /// <param name="audioTrack">The audio track chosen; "" for none.</param>
@@ -193,18 +200,19 @@ public static partial class Playback
     public static BaselinePlan Baseline(Copy copy, string audioTrack, int capKbps = 0)
     {
         ArgumentNullException.ThrowIfNull(copy);
-        var over = capKbps > 0 && copy.DurationMs > 0 && copy.Size * 8 > (long)capKbps * copy.DurationMs;
+        var over = OverCap(copy, capKbps);
         var audio = copy.AudioTracks.FirstOrDefault(a => a.Id == audioTrack);
-        var a = audio is not null && AudioWithin(audio) && (copy.Video is not null || !over) ? Names.Copy : Names.BaselineAudioCodec;
+        var a = audio is null ? "" : AudioWithin(audio) && (copy.Video is not null || !over) ? Names.Copy : Names.BaselineAudioCodec;
         string? v = copy.Video is { } video ? VideoWithin(video) && !over ? Names.Copy : Names.BaselineVideoCodec : null;
-        var method = a == Names.Copy && (v is null || v == Names.Copy) ? MethodRemux : MethodTranscode;
+        var method = (audio is null || a == Names.Copy) && (v is null || v == Names.Copy) ? MethodRemux : MethodTranscode;
         return new BaselinePlan(v, a, method);
     }
 
     /// <summary>
     /// Whether a play of <paramref name="copy"/> takes a transcode (MSFP
     /// Media playing 2.6, MSFP playback section 6): a delivery transcode, unless both its video and
-    /// its audio are copy; the baseline when it converts a stream
+    /// its audio are copy (or its video is copy and the copy has no audio
+    /// track); the baseline when it converts a stream
     /// (<see cref="Baseline"/>, at <paramref name="capKbps"/> for a play). A file or a remux never does.
     /// </summary>
     public static bool TakesTranscode(PlayRequest request, Copy copy, string audioTrack, int capKbps = 0)
@@ -213,11 +221,18 @@ public static partial class Playback
         ArgumentNullException.ThrowIfNull(copy);
         return request.Delivery switch
         {
-            DeliveryTranscode => !(copy.Video is not null && request.Transcode?.VideoCodec == Names.Copy && request.Transcode.AudioCodec == Names.Copy),
+            DeliveryTranscode => !(copy.Video is not null && request.Transcode?.VideoCodec == Names.Copy &&
+                (request.Transcode.AudioCodec == Names.Copy || !copy.AudioTracks.Any(a => a.Id == audioTrack))),
             "" => Baseline(copy, audioTrack, request.Purpose is PurposePlay or "" ? capKbps : 0).Method == MethodTranscode,
             _ => false,
         };
     }
+
+    // The copy's overall rate, size × 8 / durationMs kbit/s, above a non-zero
+    // cap; a durationMs of 0 is an unknown rate, never within (MSFP Media
+    // video 3.2, playing 2.2 step 7).
+    private static bool OverCap(Copy copy, int capKbps) =>
+        capKbps > 0 && (copy.DurationMs <= 0 || copy.Size * 8 > (long)capKbps * copy.DurationMs);
 
     // H.264 up to High and level 4.1, 8-bit 4:2:0, progressive, SDR in
     // BT.709.
@@ -283,6 +298,6 @@ public sealed record OwnerMakes
 /// method, remux or transcode.
 /// </summary>
 /// <param name="Video">The video: copy or h264; null for a copy with no video.</param>
-/// <param name="Audio">The audio: copy or aac.</param>
+/// <param name="Audio">The audio: copy or aac; "" for a copy with no audio track.</param>
 /// <param name="Method">remux or transcode.</param>
 public sealed record BaselinePlan(string? Video, string Audio, string Method);

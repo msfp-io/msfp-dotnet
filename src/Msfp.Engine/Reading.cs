@@ -12,7 +12,7 @@ public sealed partial class MsfpEngine
     // The bounds of what is kept of a peer (MSFP Media listing 2.2, MSFP catalog section 6).
     private const int MaxLibraries = 200;
     internal const int MostPeerTitles = 1_000_000;
-    private const int MaxGoneKey = 128;
+    private const int MaxGoneKey = 256;
 
     // How long a reading may take (MSFP Media listing 3.2: 5 minutes); the
     // longest a page is waited for when the peer asks to wait.
@@ -720,7 +720,8 @@ public sealed partial class MsfpEngine
             {
                 foreach (var raw in ans.Gone ?? [])
                 {
-                    if (JsonMembers.AsString(raw) is { Length: <= MaxGoneKey } k)
+                    // At most 256 bytes of UTF-8, as a title key (MSFP Media listing 3.3).
+                    if (JsonMembers.AsString(raw) is { } k && System.Text.Encoding.UTF8.GetByteCount(k) <= MaxGoneKey)
                     {
                         gone.Add(k);
                     }

@@ -69,7 +69,7 @@ public partial class PlaybackVectorTests
             };
         }
 
-        var audio = c["audio"]!.AsArray().Select(e => e!.AsObject()).Select(a => new CopyAudio(a.Str("id"), a.Str("codec"))
+        var audio = (c["audio"] as JsonArray ?? []).Select(e => e!.AsObject()).Select(a => new CopyAudio(a.Str("id"), a.Str("codec"))
         {
             Codecs = a["codecs"] is null ? null : a.Str("codecs"),
             Channels = Opt(a["channels"]),
@@ -238,7 +238,7 @@ public partial class PlaybackVectorTests
             o["baseline"] = Node(w => w.String("video", b.Video).String("audio", b.Audio).String("method", b.Method));
         }
 
-        if (r.TargetsServed(cp.Video is not null) is { } t)
+        if (r.TargetsServed(cp.Video is not null, audio.Length > 0) is { } t)
         {
             o["transcode"] = Node(t.Write);
         }
@@ -299,10 +299,10 @@ public partial class PlaybackVectorTests
         var media = TestVectors.Load(Media);
         var carrier = TestVectors.Load(Carrier);
         int N(JsonObject v, string s) => v[s]?.AsArray().Count ?? 0;
-        Assert.Equal(98 + 20 + 106 + 24 + 21 + 36,
+        Assert.Equal(98 + 20 + 115 + 31 + 21 + 36,
             N(media, "requests") + N(media, "replaces") + N(media, "deliveries") + N(media, "baseline") + N(media, "queueEntries") + N(media, "downloads"));
-        Assert.Equal(61, N(media, "reports"));
-        Assert.Equal(78, N(media, "answers"));
+        Assert.Equal(64, N(media, "reports"));
+        Assert.Equal(83, N(media, "answers"));
         Assert.Equal(19, N(media, "restarts"));
         Assert.Equal(35, N(media, "refusals"));
         Assert.Equal(0, N(media, "scans") + N(media, "limits"));
@@ -378,7 +378,8 @@ public partial class PlaybackVectorTests
             {
                 Purpose = ask.Str("purpose"), Delivery = ask.Str("delivery"), Video = ask.Str("part") == "video",
                 CatalogEtag = ask.Str("catalogEtag"),
-                Subtitles = Strings(ask["catalogSubtitles"]).Select(id => new CopySubtitle(id, "")).ToList(),
+                Subtitles = Strings(ask["catalogSubtitles"])
+                    .Select(id => new CopySubtitle(id, ask["catalogFormats"]?[id]?.GetValue<string>() ?? "")).ToList(),
             };
             var a = Playback.ReadPlayAnswer(Encoding.UTF8.GetBytes(c.Str("text")), asked);
             if (a is null != !c.Valid())

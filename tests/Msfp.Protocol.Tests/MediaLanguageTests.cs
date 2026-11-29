@@ -326,7 +326,7 @@ public sealed class MediaLanguageTests
         var visible = offer["visible"]!.AsArray().Select(e => e!.GetValue<string>()).ToList();
         var titles = offer["titles"]!.AsArray().Select(e => e!.AsObject()).ToList();
         var cases = TestVectors.Cases("media/v0/listing.json", "titleRequests");
-        Assert.Equal(48, cases.Count);
+        Assert.Equal(50, cases.Count);
         Assert.NotEmpty(titles);
         var failures = new List<string>();
         foreach (var c in cases)
