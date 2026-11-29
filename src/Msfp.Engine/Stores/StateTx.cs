@@ -3,7 +3,7 @@ using System.Text.Json;
 namespace Msfp.Stores;
 
 /// <summary>A transaction on a state (Go's state.tx).</summary>
-internal sealed class StateTx : IStoreTx, IOwnLogTx, IGroupsTx, IDownloadsTx
+internal sealed class StateTx : IStoreTx, IOwnLogTx, IGroupsTx, IDownloadsTx, IReadingTx
 {
     private readonly bool readOnly;
     private readonly HashSet<string> cloned = new(StringComparer.Ordinal);
@@ -99,6 +99,7 @@ internal sealed class StateTx : IStoreTx, IOwnLogTx, IGroupsTx, IDownloadsTx
         {
             c.Titles = new(old.Titles, StringComparer.Ordinal);
             c.Sent = new(old.Sent, StringComparer.Ordinal);
+            c.Staged = old.Staged is null ? null : new(old.Staged, StringComparer.Ordinal);
         }
         State.Catalogs[peer] = c;
         return c;
@@ -376,6 +377,44 @@ internal sealed class StateTx : IStoreTx, IOwnLogTx, IGroupsTx, IDownloadsTx
             }
         }
         return ValueTask.CompletedTask;
+    }
+
+    // A whole-list reading's pages, staged (IReadingTx).
+
+    public ValueTask StagePeerTitlesAsync(string peer, long reading, IReadOnlyList<Title> titles)
+    {
+        ArgumentNullException.ThrowIfNull(titles);
+        var c = CatalogFor(peer);
+        c.Staged ??= new(StringComparer.Ordinal);
+        foreach (var title in titles)
+        {
+            c.Staged[title.Key] = new Stored(reading, TitleJson.ToElement(title));
+        }
+        return ValueTask.CompletedTask;
+    }
+
+    public ValueTask CommitReadingAsync(string peer, long reading)
+    {
+        var c = CatalogFor(peer);
+        c.Titles = (c.Staged ?? new Dictionary<string, Stored>()).Where(kv => kv.Value.Reading == reading).ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
+        c.Staged = null;
+        return ValueTask.CompletedTask;
+    }
+
+    public ValueTask DropStagedAsync(string peer)
+    {
+        Check();
+        if (State.Catalogs.TryGetValue(peer, out var old) && old.Staged is { Count: > 0 })
+        {
+            CatalogFor(peer).Staged = null;
+        }
+        return ValueTask.CompletedTask;
+    }
+
+    public ValueTask<int> CountPeerTitlesAsync(string peer)
+    {
+        Check();
+        return new(State.Catalogs.TryGetValue(peer, out var c) ? c.Titles.Count : 0);
     }
 
     public ValueTask DropPeerTitlesAsync(string peer, IReadOnlyList<string> keys)

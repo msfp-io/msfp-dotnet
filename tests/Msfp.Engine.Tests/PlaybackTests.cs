@@ -672,4 +672,136 @@ public sealed class PlaybackTests
         var pb = await s.B.Engine.PlayAsync(s.OnB, new PlayRequest { Title = Film });
         Assert.Equal(Playback.MethodTranscode, pb.Method);
     }
+
+    // image, previews and lyrics of a title sent to the peer and then
+    // removed: 404 gone, as play (MSFP Media base 4), and the viewer reads
+    // the titles again; of one never sent: 404 not-found.
+    [Fact]
+    public async Task GoneBeyondPlay()
+    {
+        var (h, local, _) = TitlesTests.LocalHost();
+        h.Libs = [new Library { Id = "films", Name = "Films" }, new Library { Id = "music", Name = "Music" }];
+        h.EditCopy(local, 0, c => c with { PreviewLayout = new PreviewLayout(10, 10, 2, 1, 10_000, 3) });
+        const string Track = "track/mb/0c000000-0000-4000-8000-000000000003";
+        h.Titles[Track] = HostKit.MusicTrack(Track, "t", "synced");
+        using var s = await Sharing.StartAsync(h);
+        await s.A.Engine.SetLocalAsync(s.OnA, true);
+        await s.B.Engine.ReadNowAsync(s.OnB);
+        var titles = await s.PeerTitlesAsync();
+        var film = ((VideoTitle)titles[local]).Copies![0].Id;
+        var song = ((MusicTitle)titles[Track]).Copies![0].Id;
+        h.Remove(local);
+        h.Remove(Track);
+        s.A.Engine.CatalogChanged();
+        const string Never = "movie/local/Never1";
+        foreach (var (call, body, type) in new[]
+        {
+            ("image", "{\"title\":\"" + local + "\"}", "gone"),
+            ("previews", "{\"title\":\"" + local + "\",\"versionId\":\"" + film + "\"}", "gone"),
+            ("lyrics", "{\"title\":\"" + Track + "\",\"versionId\":\"" + song + "\"}", "gone"),
+            ("image", "{\"title\":\"" + Never + "\"}", "not-found"),
+            ("previews", "{\"title\":\"" + Never + "\",\"versionId\":\"" + film + "\"}", "not-found"),
+            ("lyrics", "{\"title\":\"track/mb/0c000000-0000-4000-8000-000000000009\",\"versionId\":\"" + song + "\"}", "not-found"),
+        })
+        {
+            Assert.True(await CallAsync(s, call, body) == 404, call + " " + body);
+            Assert.Contains("\"type\":\"" + type + "\"", s.Exchanges(call)[^1].ResponseBody, StringComparison.Ordinal);
+        }
+
+        // The viewer's side: Gone, and its titles read again.
+        await s.B.WaitAsync();
+        var before = s.Exchanges("titles").Count;
+        Assert.Equal(MsfpError.Gone, (await Assert.ThrowsAsync<MsfpException>(() => s.B.Engine.TrackLyricsAsync(s.OnB, Track, song))).Code);
+        await s.B.Engine.RunOnceAsync();
+        await s.B.WaitAsync();
+        Assert.True(s.Exchanges("titles").Count > before, "no reading after a gone");
+        Assert.DoesNotContain(Track, (await s.PeerTitlesAsync()).Keys);
+    }
+
+    // Endings are enforced at use, not only by the sweep (MSFP Media playing
+    // 5): a playback past its idle limit gets 410 at its next progress
+    // (which doesn't revive it) and 404 at its next media request; a
+    // download past its 24 hours, 404.
+    [Fact]
+    public async Task EndingsAtUse()
+    {
+        var clock = new FakeTime(1800000000);
+        var h = HostKit.FilmHost();
+        using var s = await Sharing.StartAsync(h, c => c with
+        {
+            NewPairing = new Limits { Streams = 2, Transcodes = 1, Downloads = 1, DownloadsPerDay = 5 },
+        }, clock: clock);
+        var pb = await s.B.Engine.PlayAsync(s.OnB, new PlayRequest { Title = Film });
+        clock.Advance(TimeSpan.FromSeconds(121)); // past the idle limit, no sweep run
+        s.B.Engine.Progress(pb.Id, 1000, true);
+        await s.WaitAsync();
+        Assert.Equal(410, s.Exchanges("progress")[^1].Status);
+        Assert.Empty(s.A.Engine.Playbacks());
+        Assert.Equal(EndReason.Expired, Last<PlaybackEnded>(s.A).Reason);
+        // A media request past the idle limit, before any progress: 404.
+        await s.B.Engine.PlayAsync(s.OnB, new PlayRequest { Title = Film });
+        var url = HostKit.StreamPath(s.Exchanges("play")[^1].ResponseBody);
+        clock.Advance(TimeSpan.FromSeconds(121));
+        Assert.Equal(404, await HostKit.GetAsync(s.A, url));
+        Assert.Empty(s.A.Engine.Playbacks());
+        // A download past its 24 hours (a download never idles).
+        var dl = await s.B.Engine.PlayAsync(s.OnB, new PlayRequest { Title = Film, Purpose = Playback.PurposeDownload, Delivery = Playback.DeliveryFile });
+        clock.Advance(TimeSpan.FromHours(23));
+        await FetchAsync(s.B, dl.Id, new MediaPath { Kind = MediaKind.File });
+        clock.Advance(TimeSpan.FromHours(1));
+        Assert.Equal(MsfpError.NotFound, await FetchErrorAsync(s.B, dl.Id, new MediaPath { Kind = MediaKind.File }));
+        await s.A.WaitAsync();
+        Assert.Contains(EndReason.TooLong, h.Stops().Values);
+    }
+
+    // The play cap of MSFP Media playing 2.2 step 6 is handed to the host for
+    // a play only; a download's speed is paced instead.
+    [Fact]
+    public async Task CapForPlayOnly()
+    {
+        var h = HostKit.FilmHost();
+        using var s = await Sharing.StartAsync(h, c => c with
+        {
+            NewPairing = new Limits { Streams = 2, Transcodes = 1, BitrateKbps = 8000, Downloads = 1, DownloadsPerDay = 5 },
+        });
+        await s.B.Engine.PlayAsync(s.OnB, new PlayRequest { Title = Film });
+        await s.B.Engine.PlayAsync(s.OnB, new PlayRequest { Title = Film, Purpose = Playback.PurposeDownload, Delivery = Playback.DeliveryFile });
+        var started = h.Starts();
+        Assert.Equal((2, 8000, 0), (started.Count, started[0].MaxBitrateKbps, started[1].MaxBitrateKbps));
+    }
+
+    // A signed 404 not-found on a part's call sends a hello at once while
+    // this server can be called too (MSFP core section 9.2), at most once a
+    // minute to a peer: so a peer that ended the pairing while this one was
+    // down is seen gone.
+    [Fact]
+    public async Task NotFoundHelloWhileCallable()
+    {
+        var clock = new FakeTime(1800000000);
+        using var s = await Sharing.StartAsync(HostKit.FilmHost(), clock: clock);
+        async Task<int> Hellos()
+        {
+            await s.WaitAsync();
+            return s.Exchanges("hello").Count;
+        }
+
+        var before = await Hellos();
+        var never = new PlayRequest { Title = "movie/tmdb/5" };
+        await PlayErrorAsync(s, never);
+        Assert.Equal(before + 1, await Hellos());
+        await PlayErrorAsync(s, never);
+        Assert.Equal(before + 1, await Hellos());
+        clock.Advance(TimeSpan.FromSeconds(61));
+        await PlayErrorAsync(s, never);
+        Assert.Equal(before + 2, await Hellos());
+        // The pairing ended while B was down: its next reading's signed 404
+        // brings the hello that tells it.
+        s.Net.Down(s.B.Host, true);
+        await s.A.Engine.EndAsync(s.OnA);
+        s.Net.Down(s.B.Host, false);
+        clock.Advance(TimeSpan.FromSeconds(61));
+        await Assert.ThrowsAsync<MsfpException>(() => s.B.Engine.ReadNowAsync(s.OnB));
+        await s.B.WaitAsync();
+        Assert.Equal(PeerState.Gone, (await s.B.RecordAsync(s.OnB)).State);
+    }
 }

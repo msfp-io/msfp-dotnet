@@ -218,7 +218,12 @@ unless you say more, 32 MiB suggested). Theme songs and theme videos are extras 
 whether you offer them is your operator's choice. A download's late
 reports count for 30 days, across restarts: the shipped
 stores keep downloads (`IDownloadsTx`); a store of your own implements it
-too, or they last until a restart. A download's pace follows
+too, or they last until a restart. A peer's whole list is staged in the
+store as it comes, and what is kept of each peer stays within
+`MsfpConfig.MaxPeerTitles` (`IReadingTx`, which the shipped stores
+implement too). Media answers carry `nosniff` and a sandboxing CSP
+through a sink that implements `IHeaderSink` (`MsfpEngine.MediaHeaders`
+otherwise). A download's pace follows
 `MsfpConfig.TimeProvider` and waits with its timers.
 
 Preview sheets are re-encoded, so that only their pixels pass: those a

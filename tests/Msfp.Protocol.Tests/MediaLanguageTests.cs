@@ -189,6 +189,10 @@ public sealed class MediaLanguageTests
             (409, "something-new", true, Problems.MeansBusy), (409, "", true, Problems.MeansBusy), (410, "x", false, Problems.MeansStopped),
             (400, "x", false, Problems.MeansBadAsk), (429, "", false, Problems.MeansBusy), (503, Playback.ProblemUnreachable, true, Problems.MeansBusy),
             (500, "", false, Problems.MeansBusy), (404, Problems.NotSupported, true, Problems.MeansOther), (418, "", true, Problems.MeansOther),
+            // On play, a 500 is read as not playable (MSFP Media base 4,
+            // playing 2.5); elsewhere, temporary.
+            (500, Problems.Internal, true, Problems.MeansNotPlayable), (500, "", true, Problems.MeansNotPlayable),
+            (500, Problems.Internal, false, Problems.MeansBusy),
             // A known type with another status is read by its status.
             (409, Playback.ProblemGone, true, Problems.MeansBusy),
         })

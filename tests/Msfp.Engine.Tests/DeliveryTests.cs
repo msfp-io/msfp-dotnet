@@ -683,4 +683,34 @@ public sealed class DeliveryTests
 
         Assert.Equal(MsfpError.NotFound, await FetchErrorAsync(s, pb.Id, new MediaPath { Kind = MediaKind.Ass, Track = "s2" }));
     }
+
+    // A queue entry's delivery or remux media type the source doesn't make
+    // refuses the request as the request's own would (MSFP Media music 5.2):
+    // 409 delivery-refused, 409 target-refused; it isn't left out.
+    [Fact]
+    public async Task QueueEntryRefusals()
+    {
+        var h = new FakeHost { Libs = [new Library { Id = "music", Name = "Music" }], Protocol = "file", Queue = true };
+        static string Key(string n) => "track/mb/0c000000-0000-4000-8000-00000000000" + n;
+        foreach (var n in new[] { "3", "5" })
+        {
+            h.Titles[Key(n)] = HostKit.MusicTrack(Key(n), "c" + n);
+        }
+
+        using var s = await Sharing.StartAsync(h);
+        foreach (var (entry, want) in new[]
+        {
+            ("{\"title\":\"" + Key("5") + "\",\"delivery\":\"foo\"}", "delivery-refused"),
+            ("{\"title\":\"" + Key("5") + "\",\"delivery\":\"remux\",\"mediaType\":\"audio/x-matroska\"}", "target-refused"),
+            ("{\"title\":\"" + Key("5") + "\",\"delivery\":\"remux\",\"mediaType\":\"video/mp4\"}", "target-refused"),
+        })
+        {
+            var body = "{\"title\":\"" + Key("3") + "\",\"delivery\":\"file\",\"queue\":[" + entry + "]}";
+            Assert.True(await CallAsync(s, "play", body) == 409, entry);
+            Assert.Contains("\"type\":\"" + want + "\"", s.Exchanges("play")[^1].ResponseBody, StringComparison.Ordinal);
+        }
+
+        Assert.Empty(s.A.Engine.Playbacks());
+    }
 }
+

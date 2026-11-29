@@ -94,14 +94,20 @@ public sealed partial class MsfpEngine
         }
 
         OfferedCopy? c;
+        bool held;
         try
         {
-            c = await OfferedCopyAsync(p, @in.Title, @in.VersionId, ct).ConfigureAwait(false);
+            (c, held) = await OfferedCopyAsync(p, @in.Title, @in.VersionId, ct).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             _log.LogWarning(e, "msfp: the host's title couldn't be read for its previews");
             return Answer.Refuse(ProblemType.Internal);
+        }
+
+        if (!held)
+        {
+            return await NotHeldAsync(p, @in.Title, ct).ConfigureAwait(false);
         }
 
         if (c?.Copy.PreviewLayout is not { } t)
@@ -116,11 +122,34 @@ public sealed partial class MsfpEngine
     }
 
     // The copy of that ID of a title the peer may play here, as the catalog
-    // sends it; null for none.
-    private async Task<OfferedCopy?> OfferedCopyAsync(PeerRecord p, string key, string id, CancellationToken ct)
+    // sends it; null for none. Held says whether the title is sent to the
+    // peer now, with any copy.
+    private async Task<(OfferedCopy? Copy, bool Held)> OfferedCopyAsync(PeerRecord p, string key, string id, CancellationToken ct)
     {
         var (copies, _) = await OfferedCopiesAsync(p, key, ct).ConfigureAwait(false);
-        return copies.FirstOrDefault(c => c.Id == id);
+        return (copies.FirstOrDefault(c => c.Id == id), copies.Count > 0);
+    }
+
+    // The refusal of a call naming a title the peer may not be given now:
+    // 404 gone when it was sent to this peer and is no longer held for it
+    // (MSFP Media base 4, playing 2.2 step 3), else 404 not-found, so that a
+    // peer never learns of a title it couldn't see. The record is the
+    // catalog's own (SentAsync). play, image, previews and lyrics answer so.
+    private async Task<Answer> NotHeldAsync(PeerRecord p, string key, CancellationToken ct)
+    {
+        IReadOnlyList<string> told = [];
+        try
+        {
+            await _store.ReadAsync(async tx => told = await tx.SentAsync(p.Id, [key]).ConfigureAwait(false), ct)
+                .ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.LogWarning(e, "msfp: the titles sent to a peer couldn't be read");
+            return Answer.Refuse(ProblemType.Internal);
+        }
+
+        return Answer.Refuse(told.Count > 0 ? ProblemType.Gone : ProblemType.NotFound);
     }
 
     // Serves a sheet under a previews ticket: only its copy's sheets, below
@@ -200,14 +229,20 @@ public sealed partial class MsfpEngine
         }
 
         OfferedCopy? c;
+        bool held;
         try
         {
-            c = await OfferedCopyAsync(p, @in.Title, @in.VersionId, ct).ConfigureAwait(false);
+            (c, held) = await OfferedCopyAsync(p, @in.Title, @in.VersionId, ct).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             _log.LogWarning(e, "msfp: the host's title couldn't be read for its lyrics");
             return Answer.Refuse(ProblemType.Internal);
+        }
+
+        if (!held)
+        {
+            return await NotHeldAsync(p, @in.Title, ct).ConfigureAwait(false);
         }
 
         if (c is not { Lyrics.Length: > 0 })

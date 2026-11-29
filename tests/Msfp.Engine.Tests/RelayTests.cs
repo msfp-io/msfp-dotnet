@@ -328,4 +328,135 @@ public sealed class RelayTests
             }
         }
     }
+
+    // A relayed file keeps the copy's type only when it is a video/ or
+    // audio/ one, never a page; every media answer carries nosniff and a
+    // sandboxing CSP (MSFP Media fetching 3).
+    [Fact]
+    public async Task RelayedTypesAndHeaders()
+    {
+        var h = HostKit.FilmHost();
+        var page = HostKit.Bytes("<html><script>x</script>");
+        h.EditCopy(Film, 0, c => c with { MediaType = "text/html", Size = page.Length });
+        h.Files["file"] = page;
+        using var s = await Sharing.StartAsync(h);
+        var pb = await s.B.Engine.PlayAsync(s.OnB, new PlayRequest
+        {
+            Title = Film, VersionId = await PlatformTests.CopyIdAsync(s, Film, 0), Delivery = Playback.DeliveryFile,
+        });
+        var (o, err) = await FetchAsync(s, pb.Id, new MediaPath { Kind = MediaKind.File });
+        Assert.Null(err);
+        Assert.Equal("application/octet-stream", o!.ContentType);
+        Assert.Equal(("nosniff", "sandbox; default-src 'none'"), (o.Headers["X-Content-Type-Options"], o.Headers["Content-Security-Policy"]));
+        // The owning side's answer too.
+        var served = await HostKit.GetFullAsync(s.A, HostKit.StreamPath(s.Exchanges("play")[^1].ResponseBody));
+        Assert.Equal(("nosniff", "sandbox; default-src 'none'"), (served.Header("X-Content-Type-Options"), served.Header("Content-Security-Policy")));
+        Assert.Equal("application/octet-stream", Media.RelayFileType("image/svg+xml"));
+        Assert.Equal("audio/flac", Media.RelayFileType("audio/flac"));
+    }
+
+    // One peer holds at most 2 of the server's 4 slots for playlists,
+    // subtitles and fonts: its slow answers never hold every playback's.
+    [Fact]
+    public async Task SmallReadsSharedByPeer()
+    {
+        var h = HostKit.FilmHost();
+        var release = new TaskCompletionSource();
+        var entered = System.Threading.Channels.Channel.CreateUnbounded<bool>();
+        int at = 0, most = 0;
+        h.Serve = async (path, range, output, ct) =>
+        {
+            if (path.Kind == MediaKind.Subtitles)
+            {
+                var n = Interlocked.Increment(ref at);
+                lock (entered)
+                {
+                    most = Math.Max(most, n);
+                }
+
+                entered.Writer.TryWrite(true);
+                await release.Task;
+                Interlocked.Decrement(ref at);
+            }
+
+            await FakeHost.ServeBytesAsync(h.Files[FakeHost.MediaName(path)], range, output, FakeHost.TypeOf(path), ct);
+        };
+        using var s = await Sharing.StartAsync(h);
+        var pb = await s.B.Engine.PlayAsync(s.OnB, new PlayRequest { Title = Film });
+        var fetches = Enumerable.Range(0, 3).Select(_ => FetchAsync(s, pb.Id, new MediaPath { Kind = MediaKind.Subtitles, Track = "s0" })).ToList();
+        await entered.Reader.ReadAsync();
+        await entered.Reader.ReadAsync();
+        using (var wait = new CancellationTokenSource(TimeSpan.FromMilliseconds(300)))
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await entered.Reader.ReadAsync(wait.Token));
+        }
+
+        release.SetResult();
+        await Task.WhenAll(fetches);
+        Assert.True(most <= 2, $"{most} small reads of one peer at once");
+    }
+
+    // A segment without a Content-Length is cut at the cap.
+    [Fact]
+    public async Task SegmentWithoutLengthCapped()
+    {
+        var h = HostKit.FilmHost();
+        using var s = await Sharing.StartAsync(h);
+        s.B.Engine.SegmentCap = 4096;
+        var x = new Hostile(s);
+        var pb = await x.PlayAsync();
+        x.Set("seg0.m4s", (hdr, _) =>
+        {
+            hdr.Set("X-Test-No-Length", "1");
+            return new byte[64 << 10];
+        });
+        var sink = new MemorySink();
+        await Assert.ThrowsAnyAsync<Exception>(() => s.B.Engine.FetchAsync(pb.Id, new MediaPath { Kind = MediaKind.Segment, Name = "seg0.m4s" }, "", sink));
+        Assert.True(sink.Body.Length <= 4096, $"{sink.Body.Length} bytes relayed");
+    }
+
+    // A peer's body read under watch (WatchedBody): a read of media waiting
+    // for the peer past its idle limit is cut, a small read coming slower than
+    // its rate after its grace is cut, and a body read at once is never.
+    [Fact]
+    public async Task WatchedBodyCuts()
+    {
+        var stalled = new System.IO.Pipelines.Pipe();
+        await using (var w = new WatchedBody(stalled.Reader.AsStream(), TimeSpan.FromMilliseconds(40), 0, TimeSpan.Zero))
+        {
+            await Assert.ThrowsAsync<IOException>(async () => await w.ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+
+        var slow = new System.IO.Pipelines.Pipe();
+        var writer = Task.Run(async () =>
+        {
+            for (var i = 0; i < 200; i++)
+            {
+                await slow.Writer.WriteAsync(new byte[] { 1 });
+                await Task.Delay(20);
+            }
+        });
+        await using (var w = new WatchedBody(slow.Reader.AsStream(), TimeSpan.Zero, 64 << 10, TimeSpan.FromMilliseconds(50)))
+        {
+            await Assert.ThrowsAsync<IOException>(async () =>
+            {
+                var buffer = new byte[16];
+                while (await w.ReadAsync(buffer).AsTask().WaitAsync(TimeSpan.FromSeconds(5)) > 0)
+                {
+                }
+            });
+        }
+
+        await using (var w = new WatchedBody(new MemoryStream(new byte[1000]), TimeSpan.FromMilliseconds(20), 64 << 10, TimeSpan.FromMilliseconds(20)))
+        {
+            var buffer = new byte[4096];
+            while (await w.ReadAsync(buffer) > 0)
+            {
+            }
+
+            await Task.Delay(150);
+            Assert.Equal(0, await w.ReadAsync(buffer));
+        }
+    }
 }
+

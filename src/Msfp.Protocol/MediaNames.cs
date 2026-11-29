@@ -141,12 +141,17 @@ public static partial class Media
 
     /// <summary>
     /// The Content-Type a viewer's server relays a copy's file with (MSFP
-    /// Media fetching 3): the copy's own mediaType from the catalog, whatever its
-    /// top-level type, when it is a media type (MSFP Media base 3);
-    /// application/octet-stream when it has none. A segment's is
-    /// <see cref="Playback.RelayedMediaType"/>'s.
+    /// Media fetching 3): the copy's own mediaType from the catalog when it is
+    /// a video/ or audio/ media type (MSFP Media base 3);
+    /// application/octet-stream when it has none or another (text/html,
+    /// image/svg+xml…): a peer never makes this server serve a page from its
+    /// own origin. A segment's is <see cref="Playback.RelayedMediaType"/>'s.
     /// </summary>
-    public static string RelayFileType(string? mediaType) => Names.IsMediaType(mediaType) ? mediaType! : OctetStream;
+    public static string RelayFileType(string? mediaType) =>
+        Names.IsMediaType(mediaType) && (mediaType!.StartsWith("video/", StringComparison.Ordinal) ||
+                                         mediaType.StartsWith("audio/", StringComparison.Ordinal))
+            ? mediaType
+            : OctetStream;
 
     /// <summary>The media type of bytes of no known type.</summary>
     public const string OctetStream = "application/octet-stream";

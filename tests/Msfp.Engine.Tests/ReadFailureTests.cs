@@ -207,4 +207,90 @@ public sealed partial class ReadFailureTests
             Assert.Equal((c.Failure, c.Refusal, c.Keep), s.B.Engine.ReadFailureOf(c.Peer, c.Error, c.Background));
         }
     }
+
+    // What is kept of a peer stays within MsfpConfig.MaxPeerTitles: a changes
+    // reading that would pass it fails, and the next reading is whole; a
+    // whole reading comes at least daily, so what gone never named is
+    // dropped; a whole list is staged in the store as it comes, and a reading
+    // that fails halfway changes nothing (MSFP Media listing 3.2).
+    [Fact]
+    public async Task PeerTitlesBounded()
+    {
+        var clock = new FakeTime(1800000000);
+        var h = new FakeHost();
+        h.Film("films", "movie/tmdb/1", "en");
+        h.Film("films", "movie/tmdb/2", "en");
+        using var s = await Sharing.StartAsync(h, cfgB: c => c with { MaxPeerTitles = 3 }, clock: clock);
+        long SinceOfLast() => JsonNode.Parse(s.Exchanges("titles")[^1].RequestBody)?["since"]?.GetValue<long>() ?? 0;
+        Assert.Equal(2, (await s.PeerTitlesAsync()).Count);
+        // A hostile changes answer: titles never in a whole list, past the
+        // bound, no gone.
+        var template = JsonNode.Parse(s.Exchanges("titles")[0].ResponseBody)!["titles"]![0]!.ToJsonString();
+        JsonNode Title(string key)
+        {
+            var t = JsonNode.Parse(template)!;
+            t["key"] = key;
+            return t;
+        }
+
+        var forged = false;
+        s.Hostile((path, _, body) =>
+        {
+            if (!forged || !path.EndsWith("/titles", StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            var a = JsonNode.Parse(body)!.AsObject();
+            if (a["changes"]?.GetValue<bool>() != true)
+            {
+                return null;
+            }
+
+            a["titles"] = new JsonArray(Title("movie/tmdb/100"), Title("movie/tmdb/101"));
+            return HostKit.Bytes(a.ToJsonString());
+        });
+        forged = true;
+        Assert.Equal(MsfpError.Unreachable, (await Assert.ThrowsAsync<MsfpException>(() => s.B.Engine.ReadNowAsync(s.OnB))).Code);
+        Assert.NotEqual(0, SinceOfLast());
+        Assert.True((await s.PeerTitlesAsync()).Count <= 3, "kept past the bound");
+        forged = false;
+        await s.B.Engine.ReadNowAsync(s.OnB);
+        Assert.Equal(0, SinceOfLast());
+        Assert.Equal(2, (await s.PeerTitlesAsync()).Count);
+        // Readings of changes, a day after the last whole one: whole.
+        await s.B.Engine.ReadNowAsync(s.OnB);
+        Assert.NotEqual(0, SinceOfLast());
+        clock.Advance(TimeSpan.FromHours(25));
+        await s.B.Engine.ReadNowAsync(s.OnB);
+        Assert.Equal(0, SinceOfLast());
+        // A whole list of two pages whose second fails: nothing changes.
+        var page = 0;
+        s.Hostile((path, hdr, body) =>
+        {
+            if (!path.EndsWith("/titles", StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            if (++page == 1)
+            {
+                var a = JsonNode.Parse(body)!.AsObject();
+                a["titles"] = new JsonArray(Title("movie/tmdb/300"));
+                a["next"] = "p2";
+                a["changes"] = false;
+                return HostKit.Bytes(a.ToJsonString());
+            }
+
+            hdr.Set("X-Test-Status", "500");
+            return "{\"type\":\"internal-error\",\"title\":\"Internal error\",\"status\":500}"u8.ToArray();
+        });
+        clock.Advance(TimeSpan.FromHours(25));
+        await Assert.ThrowsAsync<MsfpException>(() => s.B.Engine.ReadNowAsync(s.OnB));
+        var kept = await s.PeerTitlesAsync();
+        Assert.Equal(2, kept.Count);
+        Assert.DoesNotContain("movie/tmdb/300", kept.Keys);
+        Assert.Equal(2, page);
+    }
 }
+

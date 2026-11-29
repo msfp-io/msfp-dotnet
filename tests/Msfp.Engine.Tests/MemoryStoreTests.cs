@@ -290,4 +290,36 @@ public sealed class MemoryStoreTests
         using var st = new MemoryStore();
         Assert.IsType<PlainSealer>(st.Sealer);
     }
+
+    // A whole-list reading staged (IReadingTx): the titles kept stay as they
+    // were until it is committed; then the staged ones are the titles, and
+    // nothing stays staged; what is dropped is dropped of every reading.
+    [Fact]
+    public async Task StagedReading()
+    {
+        using var st = new MemoryStore();
+        async Task Update(Func<IStoreTx, IReadingTx, ValueTask> fn) => await st.UpdateAsync(tx => fn(tx, (IReadingTx)tx), Ct);
+        async Task<int> Count()
+        {
+            var n = -1;
+            await st.ReadAsync(async tx => n = await ((IReadingTx)tx).CountPeerTitlesAsync("p"), Ct);
+            return n;
+        }
+
+        await Update((tx, _) => tx.PutPeerTitlesAsync("p", 1, [Video("a"), Video("b")]));
+        await Update((_, rt) => rt.StagePeerTitlesAsync("p", 2, [Video("b"), Video("c")]));
+        await Update((_, rt) => rt.StagePeerTitlesAsync("p", 2, [Video("d")]));
+        Assert.Equal(2, await Count());
+        // A failed reading's pages dropped: nothing of them is committed.
+        await Update((_, rt) => rt.DropStagedAsync("p"));
+        await Update((_, rt) => rt.StagePeerTitlesAsync("p", 3, [Video("b"), Video("e")]));
+        await Update((_, rt) => rt.CommitReadingAsync("p", 3));
+        IReadOnlyList<Title> titles = [];
+        await st.ReadAsync(async tx => titles = await tx.PeerTitlesAsync("p", "", 10), Ct);
+        Assert.Equal(["b", "e"], titles.Select(t => t.Key));
+        // Committing again, with nothing staged: an empty whole list.
+        await Update((_, rt) => rt.CommitReadingAsync("p", 4));
+        Assert.Equal(0, await Count());
+    }
 }
+

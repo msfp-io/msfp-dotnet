@@ -254,6 +254,7 @@ public sealed partial class JsonFileStore : IStore, ISealerProvider, IDisposable
             {
                 Titles = new SortedDictionary<string, Stored>(c.Titles, StringComparer.Ordinal).ToDictionary(StringComparer.Ordinal),
                 Sent = c.Sent,
+                Staged = c.Staged,
             });
         }
         if (d.Own)

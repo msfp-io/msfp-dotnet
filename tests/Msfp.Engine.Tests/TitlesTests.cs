@@ -170,9 +170,10 @@ public sealed class TitlesTests
         Assert.Equal(MsfpError.Unreachable, (await Assert.ThrowsAsync<MsfpException>(() => s.B.Engine.TitleImageAsync(s.OnB, local))).Code);
         s.Hostile(null);
 
-        // Local titles no longer shared: the owner refuses.
+        // Local titles no longer shared: the owner refuses, gone, as they
+        // were sent before (MSFP Media base 4).
         await s.A.Engine.SetLocalAsync(s.OnA, false);
-        Assert.Equal(MsfpError.NotFound, (await Assert.ThrowsAsync<MsfpException>(() => s.B.Engine.TitleImageAsync(s.OnB, local))).Code);
+        Assert.Equal(MsfpError.Gone, (await Assert.ThrowsAsync<MsfpException>(() => s.B.Engine.TitleImageAsync(s.OnB, local))).Code);
         Assert.Equal(404, await HostKit.GetAsync(s.A, target));
     }
 

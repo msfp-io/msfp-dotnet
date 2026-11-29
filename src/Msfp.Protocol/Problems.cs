@@ -41,13 +41,13 @@ public static class Problems
     /// <summary>409 on play: another delivery, other targets (<see cref="ReadInstead"/>).</summary>
     public const string MeansAskElse = "ask else";
 
-    /// <summary>409 not-playable on play.</summary>
+    /// <summary>409 not-playable on play, and a 500 on play.</summary>
     public const string MeansNotPlayable = "not playable";
 
     /// <summary>410: the playback is over.</summary>
     public const string MeansStopped = "stopped";
 
-    /// <summary>409 of a carrier on play, 429, 500, 503: busy now, try later.</summary>
+    /// <summary>409 of a carrier on play, 429, 500 (but on play), 503: busy now, try later.</summary>
     public const string MeansBusy = "busy";
 
     /// <summary>None of these: as the call's own text says.</summary>
@@ -108,7 +108,8 @@ public static class Problems
     /// <paramref name="onPlay"/>, playing 2.5): a type the table lists, with
     /// its own status, means what the table says; any other is read by its
     /// status alone: 400 a bad ask, 404 not found, 410 no such playback,
-    /// 429, 500 and 503 temporary, and a 409 of play busy now. A carrier's
+    /// 429, 500 and 503 temporary, and a 409 of play busy now; but on play a
+    /// 500 is read as not playable (MSFP Media base 4, playing 2.5). A carrier's
     /// own types are read so too, but MSFP's not-supported and
     /// rotation-refused, whose meanings are MSFP's (<see cref="MeansOther"/>).
     /// </summary>
@@ -135,6 +136,7 @@ public static class Problems
             404 => MeansNotFound,
             410 => MeansStopped,
             409 when onPlay => MeansBusy,
+            500 when onPlay => MeansNotPlayable,
             429 or 500 or 503 => MeansBusy,
             _ => MeansOther,
         };
