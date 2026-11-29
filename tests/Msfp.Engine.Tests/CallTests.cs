@@ -45,8 +45,8 @@ public sealed class CallTests
     public async Task CancelledWaitForTheServerFreesThePeersSlot()
     {
         var l = new CallLimiter(new CallLimits { PeerAtOnce = 2, AllAtOnce = 2, QueueWait = TimeSpan.FromSeconds(30) }.WithDefaults());
-        var x = await l.SlotsAsync("other", CancellationToken.None);
-        var y = await l.SlotsAsync("other", CancellationToken.None);
+        var (x, _) = await l.SlotsAsync("other", CancellationToken.None);
+        var (y, _) = await l.SlotsAsync("other", CancellationToken.None);
         Assert.NotNull(x);
         Assert.NotNull(y);
         for (var i = 0; i < 2; i++)
@@ -59,12 +59,52 @@ public sealed class CallTests
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
         }
 
-        x();
-        y();
+        x!();
+        y!();
         // Both of the peer's slots are free again: two at once go in, at once.
         using var soon = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-        Assert.NotNull(await l.SlotsAsync("peer", soon.Token));
-        Assert.NotNull(await l.SlotsAsync("peer", soon.Token));
+        Assert.NotNull((await l.SlotsAsync("peer", soon.Token)).Free);
+        Assert.NotNull((await l.SlotsAsync("peer", soon.Token)).Free);
+    }
+
+    // A refusal says which slots were full: rate-limited for the peer's
+    // own, server-busy for all peers'.
+    [Fact]
+    public async Task SlotRefusalNamesTheGate()
+    {
+        var l = new CallLimiter(new CallLimits { PeerAtOnce = 1, AllAtOnce = 2, QueueWait = TimeSpan.FromMilliseconds(50) }.WithDefaults());
+        var (own, _) = await l.SlotsAsync("peer", CancellationToken.None);
+        Assert.NotNull(own);
+        Assert.Equal(ProblemType.RateLimited, (await l.SlotsAsync("peer", CancellationToken.None)).Problem);
+        var (other, _) = await l.SlotsAsync("other", CancellationToken.None);
+        Assert.NotNull(other);
+        Assert.Equal(ProblemType.ServerBusy, (await l.SlotsAsync("third", CancellationToken.None)).Problem);
+    }
+
+    // A call a later bucket refuses costs the earlier ones nothing: the
+    // peer's and play's tokens are given back.
+    [Fact]
+    public void RefusedCallGivesTokensBack()
+    {
+        var now = DateTimeOffset.FromUnixTimeSeconds(1800000000);
+        var l = new CallLimiter(new CallLimits { PeerRate = 0.001, PeerBurst = 2, PlayRate = 0.001, PlayBurst = 1, AllRate = 0.001, AllBurst = 1 }.WithDefaults());
+        Assert.Null(l.Call("other", false, now));
+        // All peers' bucket is empty: refused server-busy, again and again,
+        // without emptying this peer's own or its play bucket.
+        for (var i = 0; i < 5; i++)
+        {
+            Assert.Equal(ProblemType.ServerBusy, l.Call("peer", true, now)?.Problem);
+        }
+
+        // Play's bucket refuses: the peer's token comes back too.
+        var l2 = new CallLimiter(new CallLimits { PeerRate = 0.001, PeerBurst = 2, PlayRate = 0.001, PlayBurst = 1 }.WithDefaults());
+        Assert.Null(l2.Call("peer", true, now));
+        for (var i = 0; i < 5; i++)
+        {
+            Assert.Equal(ProblemType.RateLimited, l2.Call("peer", true, now)?.Problem);
+        }
+
+        Assert.Null(l2.Call("peer", false, now));
     }
 
     [Fact]

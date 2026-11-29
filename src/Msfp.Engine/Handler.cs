@@ -260,11 +260,11 @@ public sealed partial class MsfpEngine
             }
         }
 
-        var free = await _limits.SlotsAsync(key, ct).ConfigureAwait(false);
+        var (free, refused) = await _limits.SlotsAsync(key, ct).ConfigureAwait(false);
         if (free is null)
         {
             return v.Known
-                ? (req, Answer.Refuse(ProblemType.ServerBusy, 1), null)
+                ? (req, Answer.Refuse(refused!, 1), null)
                 : (null, Answer.PlainRefusal, null);
         }
 

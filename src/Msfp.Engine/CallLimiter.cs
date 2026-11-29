@@ -106,15 +106,18 @@ internal sealed class CallLimiter(CallLimits limits)
                 _peers[key] = b;
             }
 
+            // Each bucket is taken from only once all have a token: a call
+            // one of them refuses costs the others nothing.
             var (ok, after) = b.Take(now, limits.PeerRate, limits.PeerBurst);
             if (!ok)
             {
                 return (ProblemType.RateLimited, after);
             }
 
+            Bucket? p = null;
             if (play)
             {
-                if (!_plays.TryGetValue(key, out var p))
+                if (!_plays.TryGetValue(key, out p))
                 {
                     p = new Bucket(limits.PlayBurst, now);
                     _plays[key] = p;
@@ -123,21 +126,34 @@ internal sealed class CallLimiter(CallLimits limits)
                 (ok, after) = p.Take(now, limits.PlayRate, limits.PlayBurst);
                 if (!ok)
                 {
+                    b.Tokens++;
                     return (ProblemType.RateLimited, after);
                 }
             }
 
             (ok, after) = _all.Take(now, limits.AllRate, limits.AllBurst);
-            return ok ? null : (ProblemType.ServerBusy, after);
+            if (!ok)
+            {
+                b.Tokens++;
+                if (p is not null)
+                {
+                    p.Tokens++;
+                }
+
+                return (ProblemType.ServerBusy, after);
+            }
+
+            return null;
         }
     }
 
     /// <summary>
     /// A slot for a request at once, per peer (key "" for strangers) and in
     /// all, waiting at most QueueWait in a queue twice the slots: what frees
-    /// it, or null when there's none.
+    /// it, or the refusal: rate-limited when the peer's own slots are full,
+    /// server-busy when all peers' are.
     /// </summary>
-    public async Task<Action?> SlotsAsync(string key, CancellationToken ct)
+    public async Task<(Action? Free, string? Problem)> SlotsAsync(string key, CancellationToken ct)
     {
         Gate peer;
         lock (_lock)
@@ -151,7 +167,7 @@ internal sealed class CallLimiter(CallLimits limits)
 
         if (!await Enter(peer, ct).ConfigureAwait(false))
         {
-            return null;
+            return (null, ProblemType.RateLimited);
         }
 
         // The peer's slot is given back whatever ends the wait for the
@@ -170,14 +186,14 @@ internal sealed class CallLimiter(CallLimits limits)
         if (!all)
         {
             peer.Slots.Release();
-            return null;
+            return (null, ProblemType.ServerBusy);
         }
 
-        return () =>
+        return (() =>
         {
             _allGate.Slots.Release();
             peer.Slots.Release();
-        };
+        }, null);
     }
 
     private async Task<bool> Enter(Gate g, CancellationToken ct)

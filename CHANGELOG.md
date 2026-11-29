@@ -75,6 +75,11 @@
   announcing more is refused).
 
 ### Fixed
+- A call refused by a later limit no longer costs the earlier ones: the
+  peer's and play's tokens are given back, as msfp-go does.
+- A request refused for its slots says which were full: 429
+  `rate-limited` for the peer's own, 503 `server-busy` for all peers'
+  (before, always `server-busy`), as msfp-go does.
 - Groups: an `unbanned` lifts its ban's cut too (MSFP groups section
   3.5): a member unbanned and invited again counts its later events.
   Before, its events after the ban's `lastSeq` never counted, so it had no
