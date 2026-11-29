@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.11.0-preview (2026-11-29): hostile peers bounded, groups capped, playback ended at use
+
+Matches msfp-go v0.12.0.
 
 ### Security
 - Groups: caps on what a copy keeps (MSFP groups section 3.2): at most
