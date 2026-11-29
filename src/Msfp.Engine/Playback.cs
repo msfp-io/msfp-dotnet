@@ -700,7 +700,13 @@ public sealed partial class MsfpEngine
 
         if (copies.Count == 0)
         {
-            return Answer.Refuse(ProblemType.NotFound);
+            // gone when it was sent to this peer and is no longer held for it
+            // (MSFP Media playing 2.2 step 3, base 4), else not-found: a peer
+            // never learns of a title it couldn't see.
+            IReadOnlyList<string> told = [];
+            await _store.ReadAsync(async tx => told = await tx.SentAsync(p.Id, [@in.Title]).ConfigureAwait(false), ct)
+                .ConfigureAwait(false);
+            return Answer.Refuse(told.Count > 0 ? ProblemType.Gone : ProblemType.NotFound);
         }
 
         // 4. The copy (the one versionId names, else the first, the host's

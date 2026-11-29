@@ -53,6 +53,31 @@ public sealed class PlaybackTests
     }
 
     [Fact]
+    public async Task PlayOfTitleNoLongerHeld()
+    {
+        // A title sent to the peer and then removed: 404 gone (MSFP Media
+        // playing 2.2 step 3, base 4); one never sent to it (in a library not
+        // offered, or never held): 404 not-found, so it learns of none.
+        var h = new FakeHost { Libs = [new Library { Id = "films", Name = "Films" }, new Library { Id = "kept", Name = "Not offered" }] };
+        h.Film("films", "movie/tmdb/1", "en");
+        h.Film("films", "movie/tmdb/2", "en");
+        using var s = await Sharing.StartAsync(h);
+        await s.A.Engine.SetOffersAsync(s.OnA, ["films"]);
+        h.Film("kept", "movie/tmdb/9", "en");
+        s.A.Engine.CatalogChanged();
+        await s.B.Engine.ReadNowAsync(s.OnB);
+        h.Remove("movie/tmdb/1");
+        h.Remove("movie/tmdb/9");
+        Assert.Equal(MsfpError.Gone, await PlayErrorAsync(s, new PlayRequest { Title = "movie/tmdb/1" }));
+        Assert.Contains("\"type\":\"gone\"", s.Exchanges("play")[^1].ResponseBody, StringComparison.Ordinal);
+        foreach (var never in new[] { "movie/tmdb/9", "movie/tmdb/5" })
+        {
+            Assert.Equal(MsfpError.NotPlayable, await PlayErrorAsync(s, new PlayRequest { Title = never }));
+            Assert.Contains("\"type\":\"not-found\"", s.Exchanges("play")[^1].ResponseBody, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public async Task PlayAndRelay()
     {
         var h = HostKit.FilmHost();
