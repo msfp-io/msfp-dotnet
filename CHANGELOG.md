@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.10.1-preview (2026-11-28): a play of a title no longer held is refused gone
 
 ### Fixed
 - A play of a title this server sent to the peer and no longer holds for
