@@ -104,8 +104,21 @@ public sealed class PoolsTests
         }
 
         Assert.Equal(MsfpError.StreamLimitReached, Refusal(() => e.AdmitPools(p, Playback.PurposePlay, false, "direct", null)));
-        // The link's own limits come before any pool.
-        var q = new PeerRecord { Id = "q", Limits = new Limits { Streams = 1 }, Pools = pools };
-        Assert.Equal("q", e.AdmitPools(q, Playback.PurposePlay, false, "direct", null).Pool);
+        // Groups of the same age keep the link's order.
+        var tie = new Dictionary<string, GroupRecord>(StringComparer.Ordinal)
+        {
+            ["b"] = new() { Id = "b", Since = t0, Pool = new Limits { Streams = 1 } },
+            ["a"] = new() { Id = "a", Since = t0, Pool = new Limits { Streams = 1 } },
+        };
+        Assert.Equal(["b", "a"], MsfpEngine.LinkPools(["b", "a"], tie).Select(x => x.Group));
+        // The link's own limits come before any pool: on an engine of its
+        // own, where both its limits and a group's pool have room, the first
+        // play takes its own limits, the next the pool.
+        using var f = await EngineAsync();
+        var q = new PeerRecord { Id = "q", Limits = new Limits { Streams = 1 }, Pools = [new GroupPool { Group = "fresh", Limits = new Limits { Streams = 1 } }] };
+        foreach (var want in new[] { "q", "group:fresh" })
+        {
+            Assert.Equal(want, f.AdmitPools(q, Playback.PurposePlay, false, "direct", null).Pool);
+        }
     }
 }
