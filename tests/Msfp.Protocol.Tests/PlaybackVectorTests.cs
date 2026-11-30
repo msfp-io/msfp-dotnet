@@ -306,7 +306,7 @@ public partial class PlaybackVectorTests
         Assert.Equal(19, N(media, "restarts"));
         Assert.Equal(35, N(media, "refusals"));
         Assert.Equal(0, N(media, "scans") + N(media, "limits"));
-        Assert.Equal((10, 1, 19, 8, 21), (N(carrier, "requests"), N(carrier, "deliveries"), N(carrier, "scans"), N(carrier, "answers"), N(carrier, "limits")));
+        Assert.Equal((10, 1, 19, 8, 22), (N(carrier, "requests"), N(carrier, "deliveries"), N(carrier, "scans"), N(carrier, "answers"), N(carrier, "limits")));
         Assert.Equal(0, N(carrier, "replaces") + N(carrier, "baseline") + N(carrier, "queueEntries") + N(carrier, "downloads") +
             N(carrier, "reports") + N(carrier, "restarts") + N(carrier, "refusals"));
 

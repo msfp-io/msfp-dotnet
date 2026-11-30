@@ -110,8 +110,8 @@ public static partial class Playback
     /// <summary>
     /// Reads the limits object of a libraries answer as a caller keeps it
     /// (MSFP playback section 5): null, ignored whole, for one that isn't an
-    /// object or one of whose members isn't an integer (null included); a
-    /// member out of its range is ignored alone; transcodes above streams is
+    /// object; a member that isn't an integer (null included) or is out of
+    /// its range is ignored alone, the others kept; transcodes above streams is
     /// ignored only when streams is kept, audioTranscodes likewise; unknown
     /// members are ignored, scanBytes among them since proposal 17 (a scan's
     /// answer states its cap).
@@ -146,7 +146,7 @@ public static partial class Playback
 
             if (JsonMembers.AsInteger(v) is not { } n)
             {
-                return null;
+                continue; // not an integer (null included): ignored alone
             }
 
             if (n >= floor && n <= top)
