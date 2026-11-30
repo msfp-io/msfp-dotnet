@@ -148,13 +148,23 @@ internal sealed class CallLimiter(CallLimits limits)
     }
 
     /// <summary>
-    /// A slot for a request at once, per peer (key "" for strangers) and in
-    /// all, waiting at most QueueWait in a queue twice the slots: what frees
+    /// A slot for a request at once, per peer (none for a stranger, key "")
+    /// and in all, waiting at most QueueWait in a queue twice the slots: what frees
     /// it, or the refusal: rate-limited when the peer's own slots are full,
     /// server-busy when all peers' are.
     /// </summary>
     public async Task<(Action? Free, string? Problem)> SlotsAsync(string key, CancellationToken ct)
     {
+        // A stranger's call (key "": pair, group-pair) has no peer's own
+        // slots, only all peers' (as msfp-go): strangers sharing one gate
+        // would refuse each other's redemptions.
+        if (key.Length == 0)
+        {
+            return await Enter(_allGate, ct).ConfigureAwait(false)
+                ? (() => _allGate.Slots.Release(), null)
+                : (null, ProblemType.ServerBusy);
+        }
+
         Gate peer;
         lock (_lock)
         {

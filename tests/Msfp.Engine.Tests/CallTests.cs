@@ -81,6 +81,26 @@ public sealed class CallTests
         Assert.Equal(ProblemType.ServerBusy, (await l.SlotsAsync("third", CancellationToken.None)).Problem);
     }
 
+    // Strangers (key "") have no gate of their own, only all peers' (as
+    // msfp-go): more of them at once than a peer's slots all get in.
+    [Fact]
+    public async Task StrangersShareOnlyTheServersSlots()
+    {
+        var l = new CallLimiter(new CallLimits { PeerAtOnce = 2, AllAtOnce = 10, QueueWait = TimeSpan.FromMilliseconds(50) }.WithDefaults());
+        var frees = new List<Action>();
+        for (var i = 0; i < 10; i++)
+        {
+            var (free, problem) = await l.SlotsAsync("", CancellationToken.None);
+            Assert.NotNull(free);
+            Assert.Null(problem);
+            frees.Add(free!);
+        }
+
+        Assert.Equal(ProblemType.ServerBusy, (await l.SlotsAsync("", CancellationToken.None)).Problem);
+        frees.ForEach(f => f());
+        Assert.NotNull((await l.SlotsAsync("", CancellationToken.None)).Free);
+    }
+
     // A call a later bucket refuses costs the earlier ones nothing: the
     // peer's and play's tokens are given back.
     [Fact]

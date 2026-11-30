@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Strangers' calls (`pair`, `group-pair`) no longer share one gate of a
+  peer's size: like msfp-go, they take only the server's own slots, so
+  many redemptions at once aren't refused for each other.
+
 ## v0.11.0-preview (2026-11-29): hostile peers bounded, groups capped, playback ended at use
 
 Matches msfp-go v0.12.0.
