@@ -299,7 +299,7 @@ public partial class PlaybackVectorTests
         var media = TestVectors.Load(Media);
         var carrier = TestVectors.Load(Carrier);
         int N(JsonObject v, string s) => v[s]?.AsArray().Count ?? 0;
-        Assert.Equal(98 + 20 + 115 + 31 + 21 + 36,
+        Assert.Equal(98 + 20 + 125 + 31 + 23 + 36,
             N(media, "requests") + N(media, "replaces") + N(media, "deliveries") + N(media, "baseline") + N(media, "queueEntries") + N(media, "downloads"));
         Assert.Equal(64, N(media, "reports"));
         Assert.Equal(83, N(media, "answers"));

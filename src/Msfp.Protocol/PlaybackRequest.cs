@@ -398,7 +398,9 @@ public sealed record PlayReader
     /// as <see cref="Playback.PurposeAllows"/> says. Unknown members (the
     /// container, languages and subtitleTrack of earlier drafts among them)
     /// are ignored, whatever they hold. Track IDs are checked later, at step
-    /// 4 (<see cref="PlayRequest.TrackIdsOk"/>). Music's queue is left to
+    /// 4 (<see cref="PlayRequest.TrackIdsOk"/>); a music track's
+    /// burnSubtitle is ignored, whatever it holds (MSFP Media music 5).
+    /// Music's queue is left to
     /// <see cref="Music.CheckQueue"/>, from <paramref name="members"/>.
     /// </summary>
     /// <param name="body">The request's body.</param>
@@ -421,13 +423,21 @@ public sealed record PlayReader
             throw Playback.BadPlay("purpose " + purpose + " isn't one this carrier takes");
         }
 
-        var (delivery, mediaType, targets, emptyTrack) = Playback.ReadDelivery(o);
+        var (delivery, mediaType, targets, badBurn) = Playback.ReadDelivery(o);
+        // A track's burnSubtitle is ignored, whatever it holds: there is no
+        // picture to burn it into (MSFP Media music 5).
+        if (targets is not null && MusicKey.Is(title, "track"))
+        {
+            targets = targets with { BurnSubtitle = "" };
+            badBurn = false;
+        }
+
         var renditions = Playback.Boolean(o, "audioRenditions") ?? false;
         var start = Playback.Integer(o, "startPositionMs", Playback.MaxPositionMs);
         var kbps = (int)Playback.Integer(o, "maxBitrateKbps", Playback.MaxKbps);
         var versionId = Playback.Text(o, "versionId") ?? "";
         var audioTrack = Playback.Text(o, "audioTrack");
-        emptyTrack |= audioTrack == "";
+        var emptyTrack = badBurn || audioTrack == "";
         var replaces = Playback.Text(o, "replaces");
         if (replaces is not null && !Playback.PlayId(replaces))
         {

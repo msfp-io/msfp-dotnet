@@ -79,7 +79,8 @@ public static partial class Music
     /// or queue isn't an array, holds more than <see cref="MaxQueue"/>
     /// entries, or holds an entry that isn't an object, whose title isn't a
     /// track key in canonical form, is title itself or a repeat, whose
-    /// versionId isn't a version ID, whose delivery isn't a token, or whose
+    /// versionId isn't a string (any string is taken: one naming none of the
+    /// track's copies plays its first), whose delivery isn't a token, or whose
     /// mediaType or transcode is malformed or out of its combination (a
     /// mediaType with the entry's own delivery remux only, and then
     /// required; a transcode object with its own delivery transcode only).
@@ -141,9 +142,11 @@ public static partial class Music
             var versionId = "";
             if (o.TryGetPropertyValue("versionId", out var vid))
             {
-                if (JsonMembers.AsString(vid) is not { } v || !Playback.Id(v))
+                // Any string: one naming none of the track's copies, of
+                // any form, plays its first copy (MSFP Media music 5.2).
+                if (JsonMembers.AsString(vid) is not { } v)
                 {
-                    throw Playback.BadPlay("a queue entry's versionId isn't a version ID");
+                    throw Playback.BadPlay("a queue entry's versionId isn't a string");
                 }
 
                 versionId = v;
@@ -219,7 +222,8 @@ public static partial class Music
     /// is dropped alone when it isn't an object; when its title isn't one of
     /// asked, after the place of the entry kept before it (out of order, a
     /// repeat, the request's title); when its versionId hasn't an ID's form,
-    /// or isn't the one the request's entry named; when its method isn't
+    /// or isn't the one the request's entry named, when that one had an ID's
+    /// form (one out of it names no copy: the first plays); when its method isn't
     /// direct, remux or transcode, or not the one its delivery asks (direct
     /// for file); when its protocol isn't file for delivery file, hls
     /// otherwise. Members of earlier drafts (stream, durationMs) are
@@ -266,7 +270,7 @@ public static partial class Music
             var versionId = JsonMembers.AsString(o["versionId"]);
             var method = JsonMembers.AsString(o["method"]);
             var protocol = JsonMembers.AsString(o["protocol"]);
-            if (versionId is null || !Playback.Id(versionId) || (a.VersionId.Length > 0 && versionId != a.VersionId) ||
+            if (versionId is null || !Playback.Id(versionId) || (Playback.Id(a.VersionId) && versionId != a.VersionId) ||
                 method is null || !Methods.Contains(method) || (a.Method.Length > 0 && method != a.Method) || protocol != a.Protocol)
             {
                 continue;

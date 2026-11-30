@@ -68,7 +68,9 @@ public static partial class Playback
     /// segment format can't carry the copy's streams; a transcode codec the
     /// source doesn't encode (the video codec only for a copy with video); a
     /// copied stream (<see cref="Names.Copy"/>) that neither segment format
-    /// carries; burnSubtitle with video copy; a range other than sdr or keep,
+    /// carries; burnSubtitle with video copy; video copy of a play's copy
+    /// above <paramref name="capKbps"/> (or of durationMs 0 under a cap); a
+    /// range other than sdr or keep,
     /// or one the source can't make (for a copy with video whose video isn't
     /// copied); and a burnSubtitle the copy doesn't have. What the source
     /// makes is <paramref name="makes"/> (null, or a null member: not
@@ -145,6 +147,14 @@ public static partial class Playback
                 return RefuseTarget("burnSubtitle with video copy");
             }
 
+            // A copied picture can't be brought within the cap: video copy
+            // of a copy above it is refused, as a file or a remux is for
+            // bandwidth (MSFP Media playing 2.2 step 7, 2.7).
+            if (videoCopy && request.Purpose is PurposePlay or "" && OverCap(copy, capKbps))
+            {
+                return RefuseTarget("video copy of a copy whose overall rate is above the cap");
+            }
+
             if (hasVideo && !videoCopy && t.Range.Length > 0)
             {
                 if (t.Range is not (Names.RangeSdr or Names.RangeKeep))
@@ -210,9 +220,10 @@ public static partial class Playback
 
     /// <summary>
     /// Whether a play of <paramref name="copy"/> takes a transcode (MSFP
-    /// Media playing 2.6, MSFP playback section 6): a delivery transcode, unless both its video and
-    /// its audio are copy (or its video is copy and the copy has no audio
-    /// track); the baseline when it converts a stream
+    /// Media playing 2.6, MSFP playback section 6): a delivery transcode, unless it converts
+    /// nothing: its video copy (or the copy has no video) and its audio copy
+    /// (or the copy has no audio track), so an audio-only copy with
+    /// audioCodec copy takes none; the baseline when it converts a stream
     /// (<see cref="Baseline"/>, at <paramref name="capKbps"/> for a play). A file or a remux never does.
     /// </summary>
     public static bool TakesTranscode(PlayRequest request, Copy copy, string audioTrack, int capKbps = 0)
@@ -221,8 +232,8 @@ public static partial class Playback
         ArgumentNullException.ThrowIfNull(copy);
         return request.Delivery switch
         {
-            DeliveryTranscode => !(copy.Video is not null && request.Transcode?.VideoCodec == Names.Copy &&
-                (request.Transcode.AudioCodec == Names.Copy || !copy.AudioTracks.Any(a => a.Id == audioTrack))),
+            DeliveryTranscode => !((copy.Video is null || request.Transcode?.VideoCodec == Names.Copy) &&
+                (request.Transcode?.AudioCodec == Names.Copy || !copy.AudioTracks.Any(a => a.Id == audioTrack))),
             "" => Baseline(copy, audioTrack, request.Purpose is PurposePlay or "" ? capKbps : 0).Method == MethodTranscode,
             _ => false,
         };
