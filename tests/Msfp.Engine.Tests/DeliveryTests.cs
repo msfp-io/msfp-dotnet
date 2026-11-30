@@ -546,6 +546,33 @@ public sealed class DeliveryTests
         Assert.Equal(400, await CallAsync(s, "play", "{\"title\":\"" + Key("3") + "\",\"queue\":[{\"title\":\"" + Key("3") + "\"}]}"));
     }
 
+    // A queue entry whose versionId names none of the track's copies, well
+    // formed but stale, out of form or empty, plays the track's first copy in
+    // its place, never left out (MSFP Media music 5.2, as play's versionId:
+    // MSFP Media playing 2.6). The engine's loop, not only MusicQueue's
+    // checks (msfp-go's TestQueueEntryVersionNamingNoCopy).
+    [Fact]
+    public async Task QueueEntryVersionNamingNoCopy()
+    {
+        var h = new FakeHost { Libs = [new Library { Id = "music", Name = "Music" }], Protocol = "file", Queue = true };
+        static string Key(string n) => "track/mb/0c000000-0000-4000-8000-00000000000" + n;
+        h.Titles[Key("3")] = HostKit.MusicTrack(Key("3"), "c3");
+        foreach (var n in new[] { "5", "6", "7" })
+        {
+            var t = HostKit.MusicTrack(Key(n), "c" + n + "a");
+            h.Titles[Key(n)] = t with { Copies = [t.Copies![0], t.Copies[0] with { Id = "c" + n + "b", Etag = "m-c" + n + "b" }] };
+        }
+
+        using var s = await Sharing.StartAsync(h);
+        var body = "{\"title\":\"" + Key("3") + "\",\"delivery\":\"file\",\"queue\":["
+            + "{\"title\":\"" + Key("5") + "\",\"versionId\":\"Zz9\"},"
+            + "{\"title\":\"" + Key("6") + "\",\"versionId\":\"../x\"},"
+            + "{\"title\":\"" + Key("7") + "\",\"versionId\":\"\"}]}";
+        Assert.Equal(200, await CallAsync(s, "play", body));
+        var got = h.Starts().Single().Queue;
+        Assert.Equal([(0, "c5a"), (1, "c6a"), (2, "c7a")], got.Select(q => (q.Place, q.Copy)));
+    }
+
     // previews on demand, under a ticket of their own that is no playback, or
     // under a playback's; lyrics with none (MSFP Media video 5.5 and 5.6, MSFP
     // Media music 6).

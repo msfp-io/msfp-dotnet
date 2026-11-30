@@ -794,7 +794,11 @@ public sealed partial class MsfpEngine
                 return Answer.Refuse(ProblemType.Internal);
             }
 
-            var c = ask.VersionId.Length == 0 ? qc.FirstOrDefault() : qc.FirstOrDefault(x => x.Id == ask.VersionId);
+            // The copy its versionId names, else the track's first: a
+            // versionId of any form naming none of them plays the first
+            // (MSFP Media music 5.2, as play's versionId: playing 2.6). A
+            // track with no copy offered is left out.
+            var c = qc.FirstOrDefault(x => x.Id == ask.VersionId) ?? qc.FirstOrDefault();
             if (c is null || Serve(er, c.Copy, Playback.ChooseAudio(c.Copy, ""), kbps, enc) is not ({ } s, null))
             {
                 continue;

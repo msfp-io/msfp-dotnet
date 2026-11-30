@@ -36,6 +36,10 @@
 - Strangers' calls (`pair`, `group-pair`) no longer share one gate of a
   peer's size: like msfp-go, they take only the server's own slots, so
   many redemptions at once aren't refused for each other.
+- A music queue entry whose `versionId` names none of the track's copies
+  (a stale ID or one out of form) is no longer dropped from the queue: it
+  plays the track's first copy in its place, as msfp-go and MSFP Media
+  music 5.2 say.
 
 ## v0.11.0-preview (2026-11-29): hostile peers bounded, groups capped, playback ended at use
 
