@@ -231,10 +231,20 @@ public sealed class FolderTests : IDisposable
             Assert.Equal((Playback.MethodTranscode, Playback.MethodTranscode), (started.Method, admitted));
             var segs = Directory.GetFiles(f.Made(started.Handle)!, "*.ts");
             var kbps = segs.Sum(s => new FileInfo(s).Length) * 8 / 4000;
-            // 4 s within 1,000 kbit/s, MPEG-TS's overhead and the encoder's
-            // leeway allowed: well under the source's 6,000.
+            // 4 s within the cap of 1,000 kbit/s, 15% allowed for MPEG-TS's
+            // overhead and the encoder's leeway on so short a clip: the
+            // capped output measures about 1,030 to 1,060 (750 of video and
+            // 128 of audio asked, the rest the container's), so 1,150 leaves
+            // it a margin, while an output the cap never reached (about 2,760
+            // here, the source being 6,000) fails by far, and so does one
+            // whose video took the whole cap (about 1,330). As msfp-go's
+            // TestFolderCappedBaseline.
+            const int capKbps = 1000;
+            const double tolerance = 0.15;
+            var limit = (long)(capKbps * (1 + tolerance));
+            TestContext.Current.TestOutputHelper?.WriteLine($"{segs.Length} segments at {kbps} kbit/s");
             Assert.NotEmpty(segs);
-            Assert.InRange(kbps, 1, 1500);
+            Assert.True(kbps >= 1 && kbps <= limit, $"{segs.Length} segments at {kbps} kbit/s under a cap of {capKbps}, at most {limit} allowed");
         }
         finally
         {
