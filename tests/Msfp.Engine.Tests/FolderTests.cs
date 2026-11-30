@@ -182,4 +182,63 @@ public sealed class FolderTests : IDisposable
         Assert.Equal(("video/avi", "mpeg4", "a1"), (avi.MediaType, avi.Video?.Codec, Assert.Single(avi.AudioTracks).Id));
         Assert.True(avi.DurationMs > 1900);
     }
+
+    // Under a play's cap, the baseline is converted within it: ffmpeg's
+    // rates from CapRates, the video at most three quarters of the cap (E3
+    // of the 2026-11-29 review: as msfp-go's share-folder). With ffmpeg, on
+    // a film it makes (testsrc, 4 s at 6 Mbit/s, AAC); skipped otherwise
+    // (the SDK image has none).
+    [Fact]
+    public async Task CappedBaseline()
+    {
+        Assert.Equal((0, 0), Folder.CapRates(0, true));
+        Assert.Equal((1500, 128), Folder.CapRates(2000, true));
+        Assert.Equal((0, 96), Folder.CapRates(96, false));
+        const string rel = "Heat (1995) [tmdbid-949].mp4";
+        var make = new System.Diagnostics.ProcessStartInfo("ffmpeg") { RedirectStandardError = true, UseShellExecute = false };
+        foreach (var a in (string[])["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25:duration=4",
+            "-f", "lavfi", "-i", "sine=duration=4", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "6M", "-c:a", "aac", Path.Combine(dir, rel)])
+        {
+            make.ArgumentList.Add(a);
+        }
+
+        try
+        {
+            using var p = System.Diagnostics.Process.Start(make)!;
+            await p.StandardError.ReadToEndAsync(Ct);
+            await p.WaitForExitAsync(Ct);
+            Assert.Equal(0, p.ExitCode);
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            Assert.Skip("no ffmpeg");
+        }
+
+        var f = new Folder(dir);
+        var admitted = "";
+        var started = await f.StartAsync(new StartRequest
+        {
+            Copy = rel, Purpose = Playback.PurposePlay, Peer = Peer, AudioTrack = "a1", MaxBitrateKbps = 1000,
+            Served = new Served { Method = Playback.MethodTranscode, Segments = "mp2t", Video = Names.BaselineVideoCodec, Audio = Names.BaselineAudioCodec, Transcodes = true },
+            Admit = m =>
+            {
+                admitted = m;
+                return null!;
+            },
+        }, Ct);
+        try
+        {
+            Assert.Equal((Playback.MethodTranscode, Playback.MethodTranscode), (started.Method, admitted));
+            var segs = Directory.GetFiles(f.Made(started.Handle)!, "*.ts");
+            var kbps = segs.Sum(s => new FileInfo(s).Length) * 8 / 4000;
+            // 4 s within 1,000 kbit/s, MPEG-TS's overhead and the encoder's
+            // leeway allowed: well under the source's 6,000.
+            Assert.NotEmpty(segs);
+            Assert.InRange(kbps, 1, 1500);
+        }
+        finally
+        {
+            await f.StopAsync(started.Handle, EndReason.Stopped, Ct);
+        }
+    }
 }

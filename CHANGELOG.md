@@ -28,7 +28,9 @@
 - `limits` in a `libraries` answer: a member that isn't an integer (null
   included) is ignored alone, the others kept; before, the whole object
   was ignored (msfp-spec 3ad95df). Vectors from msfp-spec 3ad95df.
-
+- The example ShareFolder keeps the baseline it converts within a play's
+  cap: the video at most three quarters of it (`-maxrate`), the audio at
+  most 128 kbit/s, as msfp-go's share-folder (review E3 of 2026-11-29).
 
 ### Fixed
 - Strangers' calls (`pair`, `group-pair`) no longer share one gate of a
