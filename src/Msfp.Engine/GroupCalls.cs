@@ -975,7 +975,7 @@ public sealed partial class MsfpEngine
             return;
         }
 
-        var g = new GroupRecord { Id = id, Me = Base64UrlText.Encode(Current().Public()), Via = peer, Pool = _cfg.NewPairing! with { } };
+        var g = new GroupRecord { Id = id, Me = Base64UrlText.Encode(Current().Public()), Via = peer, Pool = _cfg.NewPairing! with { }, Since = Now() };
         await NewMailKeyAsync(g, ct).ConfigureAwait(false);
         await gt.PutGroupAsync(g).ConfigureAwait(false);
     }

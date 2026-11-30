@@ -402,7 +402,7 @@ public sealed partial class MsfpEngine
     // (Protocol.LimitUse.Without): a play frees its stream and its
     // transcode, a download its download but never the day's count, a scan
     // nothing.
-    private CountSlot AdmitIn(string pool, Limits l, string purpose, bool audio, string method, LivePlayback? old)
+    internal CountSlot AdmitIn(string pool, Limits l, string purpose, bool audio, string method, LivePlayback? old)
     {
         if (method is not ("direct" or "remux" or "transcode"))
         {

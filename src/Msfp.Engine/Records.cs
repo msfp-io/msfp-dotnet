@@ -494,6 +494,10 @@ public sealed record GroupRecord
     [JsonPropertyName("synced"), OmitEmpty]
     public DateTimeOffset? Synced { get; set; }
 
+    /// <summary>When this server made or joined the group: its pool is tried before those of the groups it made or joined later (MSFP groups section 9). Null for a group kept by a former version, taken as older than any other.</summary>
+    [JsonPropertyName("since"), OmitEmpty]
+    public DateTimeOffset? Since { get; set; }
+
     /// <summary>When this server called group-join to join through <see cref="Via"/>, a peer already (null: it used pair). It gives up 30 days after.</summary>
     [JsonPropertyName("joining"), OmitEmpty]
     public DateTimeOffset? Joining { get; set; }

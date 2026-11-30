@@ -396,7 +396,7 @@ public sealed partial class MsfpEngine
             throw new MsfpException(MsfpError.CodeOptions);
         }
 
-        var g = new GroupRecord { Me = Base64UrlText.Encode(Current().Public()), Pool = _cfg.NewPairing! with { } };
+        var g = new GroupRecord { Me = Base64UrlText.Encode(Current().Public()), Pool = _cfg.NewPairing! with { }, Since = Now() };
         await NewMailKeyAsync(g, ct).ConfigureAwait(false);
         var (founded, s) = SignEvent(g, new GroupState(), new GroupEvent
         {
@@ -413,7 +413,7 @@ public sealed partial class MsfpEngine
     // (for the tests, which then pass it events).
     internal async Task SeedGroupAsync(string id, CancellationToken ct = default)
     {
-        var g = new GroupRecord { Id = id, Me = Base64UrlText.Encode(Current().Public()), Pool = _cfg.NewPairing! with { } };
+        var g = new GroupRecord { Id = id, Me = Base64UrlText.Encode(Current().Public()), Pool = _cfg.NewPairing! with { }, Since = Now() };
         await NewMailKeyAsync(g, ct).ConfigureAwait(false);
         await _store.UpdateAsync(async tx => await GroupsOf(tx).PutGroupAsync(g).ConfigureAwait(false), ct).ConfigureAwait(false);
     }
@@ -545,7 +545,7 @@ public sealed partial class MsfpEngine
         EndPlaybacks(pb => offers.TryGetValue(pb.Peer, out var o) && !OfferedIn(pb.Libraries, o), EndReason.NotOffered);
     }
 
-    /// <summary>Sets the pool this server lends a group: streams, transcodes and a bitrate cap shared by its members.</summary>
+    /// <summary>Sets the pool this server lends a group: streams, transcodes and a bitrate cap shared by its members. A playback counts against the first pool with room: the link's own limits first, then its groups' pools, oldest group first, in the order this server made or joined them (MSFP groups section 9).</summary>
     /// <exception cref="MsfpException"><see cref="MsfpError.InvalidLimits"/>, <see cref="MsfpError.NotFound"/>, <see cref="MsfpError.NoGroups"/>.</exception>
     public Task SetGroupPoolAsync(string id, Limits pool, CancellationToken ct = default)
     {
@@ -1016,7 +1016,7 @@ public sealed partial class MsfpEngine
         {
             var offers = new List<string>();
             var local = new List<string>();
-            var pools = new List<GroupPool>();
+            var pools = LinkPools(p.Groups, byId);
             foreach (var id in p.Groups ?? [])
             {
                 if (!byId.TryGetValue(id, out var g))
@@ -1029,8 +1029,6 @@ public sealed partial class MsfpEngine
                 {
                     local.AddRange((g.Offers ?? []).Where(l => !local.Contains(l)));
                 }
-
-                pools.Add(new GroupPool { Group = id, Limits = g.Pool });
             }
 
             offers.Sort(StringComparer.Ordinal);
@@ -1103,12 +1101,23 @@ public sealed partial class MsfpEngine
         return output;
     }
 
+    // The pools a link's groups lend it, oldest group first: in the order
+    // this server made or joined them (GroupRecord.Since), so that a
+    // playback tries them so (MSFP groups section 9); groups of the same
+    // age, or kept by a former version (no Since, the oldest), in the
+    // link's order. A group this server no longer keeps lends none.
+    internal static List<GroupPool> LinkPools(IEnumerable<string>? groups, IReadOnlyDictionary<string, GroupRecord> byId) =>
+        (groups ?? []).Where(byId.ContainsKey)
+            .OrderBy(id => byId[id].Since ?? DateTimeOffset.MinValue) // OrderBy is stable
+            .Select(id => new GroupPool { Group = id, Limits = byId[id].Pool })
+            .ToList();
+
     // The key a pool's playbacks are counted under.
     private static string PoolKey(PeerRecord p, GroupPool pool) => pool.Group.Length == 0 ? p.Id : "group:" + pool.Group;
 
     // Whether one of a link's pools has room now for a playback of purpose
     // (Room), and whether one allows any at all (Open).
-    private (bool Room, bool Open) PoolRoom(PeerRecord p, string purpose, bool audio, LivePlayback? old)
+    internal (bool Room, bool Open) PoolRoom(PeerRecord p, string purpose, bool audio, LivePlayback? old)
     {
         bool room = false, open = false;
         foreach (var pool in PoolsOf(p))
@@ -1122,10 +1131,11 @@ public sealed partial class MsfpEngine
     }
 
     // Admits a playback of purpose in the first of a link's pools with room
-    // (groups section 9, MSFP playback section 5): each playback counts against
+    // (groups section 9, MSFP playback section 5), its own limits first, then
+    // its groups' pools oldest group first (LinkPools): each playback counts against
     // exactly one, and a day's counts are kept in the pool it counted
     // against.
-    private CountSlot AdmitPools(PeerRecord p, string purpose, bool audio, string method, LivePlayback? old)
+    internal CountSlot AdmitPools(PeerRecord p, string purpose, bool audio, string method, LivePlayback? old)
     {
         var error = new MsfpException(MsfpError.StreamLimitReached);
         foreach (var pool in PoolsOf(p))
