@@ -128,11 +128,21 @@ public sealed record GroupEvent
     /// <summary>rotated's and revoked's statement, an object.</summary>
     public JsonObject? Statement { get; init; }
 
+    /// <summary>checkpoint's watermarks: per member it raises, a seq (groups section 3.7).</summary>
+    public IReadOnlyDictionary<string, long>? Watermarks { get; init; }
+
+    /// <summary>checkpoint's state: SHA-256 of its state document, base64url.</summary>
+    public string? State { get; init; }
+
+    /// <summary>checkpoint's covered: SHA-256 of the IDs of the events it covers, base64url.</summary>
+    public string? Covered { get; init; }
+
     // The members this version reads; any other is ignored, whatever it holds.
     private static readonly string[] Known =
     [
         "group", "type", "signer", "member", "seq", "date", "ownerSeq", "asOf", "name", "settings", "nonce", "encryptionKey",
-        "nextCommitment", "newMember", "target", "on", "lastSeq", "reason", "ban", "keepPairings", "statement",
+        "nextCommitment", "newMember", "target", "on", "lastSeq", "reason", "ban", "keepPairings", "statement", "watermarks", "state",
+        "covered",
     ];
 
     /// <summary>The payload's bytes: compact JSON, the members in the order of groups section 3.1's and 3.3's tables.</summary>
@@ -149,6 +159,18 @@ public sealed record GroupEvent
         o.String("nonce", Nonce).String("encryptionKey", EncryptionKey).String("nextCommitment", NextCommitment)
             .String("newMember", NewMember).String("target", Target).Bool("on", On).Integer("lastSeq", LastSeq)
             .String("reason", Reason).String("ban", Ban).Bool("keepPairings", KeepPairings).Node("statement", Statement);
+        if (Watermarks is { } wm)
+        {
+            o.Object("watermarks", w =>
+            {
+                foreach (var (m, seq) in wm.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                {
+                    w.Integer(m, seq);
+                }
+            });
+        }
+
+        o.String("state", State).String("covered", Covered);
     });
 
     /// <summary>
@@ -175,6 +197,16 @@ public sealed record GroupEvent
                 s.GetInteger("capPerDay") ?? GroupSettings.Default.CapPerDay);
         }
 
+        Dictionary<string, long>? watermarks = null;
+        if (o.GetObject("watermarks") is { } wo)
+        {
+            watermarks = new Dictionary<string, long>(StringComparer.Ordinal);
+            foreach (var (m, v) in wo)
+            {
+                watermarks[m] = JsonMembers.AsInteger(v) ?? throw StrictJson.Bad();
+            }
+        }
+
         return new GroupEvent
         {
             Group = o.GetString("group"), Type = o.GetString("type") ?? "", Signer = o.GetString("signer") ?? "",
@@ -183,7 +215,7 @@ public sealed record GroupEvent
             Nonce = o.GetString("nonce"), EncryptionKey = o.GetString("encryptionKey"), NextCommitment = o.GetString("nextCommitment"),
             NewMember = o.GetString("newMember"), Target = o.GetString("target"), On = o.GetBool("on"), LastSeq = o.GetInteger("lastSeq"),
             Reason = o.GetString("reason"), Ban = o.GetString("ban"), KeepPairings = o.GetBool("keepPairings"),
-            Statement = o.GetObject("statement"),
+            Statement = o.GetObject("statement"), Watermarks = watermarks, State = o.GetString("state"), Covered = o.GetString("covered"),
         };
     }
 }
@@ -284,7 +316,7 @@ public sealed record GroupMember
 
 /// <summary>
 /// What a group's state makes of an event a member keeps (groups sections
-/// 3.2 and 3.5), given by <see cref="GroupState.Compute"/>.
+/// 3.2 and 3.5), given by <see cref="GroupState.Compute(string, IEnumerable{GroupEnvelope})"/>.
 /// </summary>
 public enum GroupVerdict
 {
@@ -306,13 +338,21 @@ public enum GroupVerdict
 
     /// <summary>Not signed by its member's key in force at its seq (section 3.2). Not kept.</summary>
     Forged,
+
+    /// <summary>
+    /// At or below its member's retirement line (section 3.7): it no longer
+    /// counts. <see cref="GroupEventResult.Standing"/> says whether a copy
+    /// keeps it all the same.
+    /// </summary>
+    Retired,
 }
 
 /// <summary>One event's verdict in a group's state.</summary>
 /// <param name="Event">The event read.</param>
 /// <param name="Verdict">What the state makes of it.</param>
 /// <param name="Reason">Why it doesn't count, for logs ("" when it counts).</param>
-public sealed record GroupEventResult(GroupEvent Event, GroupVerdict Verdict, string Reason);
+/// <param name="Standing">A <see cref="GroupVerdict.Retired"/> event a copy keeps all the same (section 3.7, "What a copy keeps").</param>
+public sealed record GroupEventResult(GroupEvent Event, GroupVerdict Verdict, string Reason, bool Standing = false);
 
 /// <summary>What <see cref="GroupEvents.Check"/> made of an envelope: whether a member keeps it (groups section 3.2).</summary>
 /// <param name="Event">The event read; null when its envelope, payload or signature isn't valid.</param>
@@ -330,7 +370,7 @@ public static class GroupEvents
     /// <summary>The event types (groups section 3.3).</summary>
     public const string Founded = "founded", Profile = "profile", Joined = "joined", Admin = "admin", Heir = "heir", Owner = "owner",
         Settings = "settings", Banned = "banned", Unbanned = "unbanned", Left = "left", Dissolved = "dissolved", Rotated = "rotated",
-        Revoked = "revoked";
+        Revoked = "revoked", Checkpoint = "checkpoint";
 
     /// <summary>An event's payload at most, in bytes (groups section 3.1).</summary>
     public const int MaxEvent = 4096;
@@ -409,7 +449,7 @@ public static class GroupEvents
     /// Reads an envelope as a member keeps it (groups section 3.2): well
     /// formed, signed under its signer, of the group (founded: its ID is
     /// group), dated at most 5 minutes after now. Whether it counts is
-    /// <see cref="GroupState.Compute"/>'s.
+    /// <see cref="GroupState.Compute(string, IEnumerable{GroupEnvelope})"/>'s.
     /// </summary>
     public static GroupCheck Check(GroupEnvelope e, string group, DateTimeOffset now)
     {

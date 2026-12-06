@@ -60,8 +60,8 @@ public sealed class GroupCapsTests
     }
 
     // A member flooding its neighbours' copies: 100 events of one member a
-    // day, 10 of them profiles, 100 not ready per member (groups section
-    // 3.2). The state is computed once while the events are the same.
+    // day, 10 of them profiles, and one more as the proof of its overflow;
+    // 100 not ready per member (groups section 3.2). The state is computed once while the events are the same.
     [Fact]
     public async Task EventCaps()
     {
@@ -83,10 +83,10 @@ public sealed class GroupCapsTests
 
         using var c = await CopyAsync("C");
         await c.Engine.ReceiveAsync(g.Id, Flood(3, 150, "x-note"), [], "", default);
-        Assert.Equal(100, (await EnvelopesAsync(c, g.Id)).Count);
+        Assert.Equal(101, (await EnvelopesAsync(c, g.Id)).Count);
         using var d = await CopyAsync("D");
         await d.Engine.ReceiveAsync(g.Id, Flood(3, 20, GroupEvents.Profile), [], "", default);
-        Assert.Equal(11, (await EnvelopesAsync(d, g.Id)).Count);
+        Assert.Equal(12, (await EnvelopesAsync(d, g.Id)).Count);
         using var f = await CopyAsync("F");
         clock.Advance(TimeSpan.FromDays(1));
         now = clock.GetUtcNow().ToUnixTimeSeconds();
@@ -99,6 +99,92 @@ public sealed class GroupCapsTests
         }
 
         Assert.Equal(before, f.Engine.ComputesForTest);
+    }
+
+    // A member over its day's cap: the copy keeps one event more, the proof,
+    // and the member is out of the group, whatever order the events came in
+    // (groups section 3.2).
+    [Fact]
+    public async Task Overflow()
+    {
+        var net = new Network();
+        var clock = new FakeTime(1800000000);
+        var (a, b, n, g) = await TrioAsync(net, clock);
+        using var _a = a;
+        using var _b = b;
+        using var _n = n;
+        var bId = MemberNamed(await b.Engine.GroupAsync(g.Id), "B");
+        var (s, _) = GroupState.Compute(g.Id, await EnvelopesAsync(b, g.Id));
+        var now = clock.GetUtcNow().ToUnixTimeSeconds();
+        var flood = Enumerable.Range(0, 110)
+            .Select(i => b.Engine.SignGroupEventForTest(g.Id, new GroupEvent { Type = "x-note", Seq = s.Highest(bId) + 1 + i, Date = now + i })).ToList();
+        var orders = new[] { flood, Enumerable.Reverse(flood).ToList() };
+        for (var i = 0; i < orders.Length; i++)
+        {
+            var order = orders[i];
+            using var c = await ServerAsync(net, $"C{i}", clock);
+            await c.Engine.SeedGroupAsync(g.Id);
+            await c.Engine.ReceiveAsync(g.Id, await EnvelopesAsync(a, g.Id), [], "", default);
+            await c.Engine.ReceiveAsync(g.Id, order, [], "", default);
+            var envs = await EnvelopesAsync(c, g.Id);
+            Assert.Equal(now - (now % 86400), GroupState.OverflowDay(g.Id, bId, envs));
+            var (st, _) = GroupState.Compute(g.Id, envs);
+            Assert.DoesNotContain(bId, st.Members.Keys);
+            Assert.Contains(bId, st.Excluded);
+        }
+    }
+
+    // The owner sums the list up in a checkpoint once it keeps too many
+    // events above the line: the members take it with its state document
+    // from group-sync, keep of what it retires only what a copy keeps, and
+    // the group goes on (groups section 3.7).
+    [Fact]
+    public async Task Checkpoint()
+    {
+        var net = new Network();
+        var clock = new FakeTime(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var (a, b, n, g) = await TrioAsync(net, clock);
+        using var _a = a;
+        using var _b = b;
+        using var _n = n;
+        for (var i = 0; i < 20; i++)
+        {
+            await a.Engine.SetGroupSettingsAsync(g.Id, $"Family {i}", GroupSettings.Default);
+        }
+
+        await SettleAsync(a, b, n);
+        clock.Advance(TimeSpan.FromDays(31));
+        a.Engine.CheckpointAbove = 10;
+        await a.Engine.SetGroupSettingsAsync(g.Id, "Family, summed up", GroupSettings.Default);
+        await SettleAsync(a, b, n);
+        var docs = new List<string>();
+        foreach (var c in new[] { a, b, n })
+        {
+            var r = await c.Store.ReadAsync(async tx => await ((IGroupsTx)tx).GroupAsync(g.Id), default);
+            Assert.False(string.IsNullOrEmpty(r!.Document), "no state document");
+            docs.Add(r.Document);
+            var (st, results) = GroupState.Compute(g.Id, await EnvelopesAsync(c, g.Id), Base64UrlText.Decode(r.Document));
+            Assert.NotEqual("", st.SelectedCheckpoint);
+            Assert.Equal(GroupVerdict.Counted, results[st.SelectedCheckpoint].Verdict);
+            var retired = results.Values.Where(x => x.Verdict == GroupVerdict.Retired).ToList();
+            Assert.True(retired.Count >= 20, $"{retired.Count} events retired");
+            Assert.All(retired, x => Assert.True(x.Standing));
+            var v = await c.Engine.GroupAsync(g.Id);
+            Assert.Equal(("Family, summed up", 3), (v.Name, v.Members.Count));
+        }
+
+        Assert.Single(docs.Distinct());
+        // After it: the owner's events count, and reach the members.
+        await a.Engine.SetGroupSettingsAsync(g.Id, "Family, after", GroupSettings.Default);
+        await SettleAsync(a, b, n);
+        Assert.Equal("Family, after", (await b.Engine.GroupAsync(g.Id)).Name);
+        Assert.Equal("Family, after", (await n.Engine.GroupAsync(g.Id)).Name);
+        // A newcomer's copy, from nothing: group-sync gives it the checkpoint
+        // and its document, and the same state.
+        using var newcomer = await ServerAsync(net, "C", clock);
+        await JoinGroupAsync(a, newcomer, g.Id, b, n);
+        var vc = await newcomer.Engine.GroupAsync(g.Id);
+        Assert.Equal(("Family, after", 4), (vc.Name, vc.Members.Count));
     }
 
     // group-pair's admission is a lookup in the members' keys, never a

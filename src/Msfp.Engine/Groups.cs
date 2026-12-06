@@ -148,6 +148,10 @@ public sealed partial class MsfpEngine
     private static readonly TimeSpan GroupSyncUncallable = TimeSpan.FromMinutes(5);
     private const int MaxSyncEvents = 500;
     private const int MaxPushMail = 100;
+
+    // The checkpoints kept aside until their document comes, at most
+    // (groups section 3.7).
+    private const int MaxWaiting = 8;
     private const int MaxKeptMail = 1000;
 
     // How long a server waits to join through group-join, and a join waits
@@ -318,7 +322,7 @@ public sealed partial class MsfpEngine
         }
 
         var (env, id) = GroupEvents.Sign(key, ev);
-        var (next, results) = Compute(ev.Type == GroupEvents.Founded ? id : g.Id, KeptEvents(g).Select(Envelope).Append(env));
+        var (next, results) = Compute(ev.Type == GroupEvents.Founded ? id : g.Id, KeptEvents(g).Select(Envelope).Append(env), DocOf(g));
         if (results.GetValueOrDefault(id) is not { Verdict: GroupVerdict.Counted })
         {
             throw new MsfpException(MsfpError.NoRight, results.GetValueOrDefault(id)?.Reason ?? "");
@@ -974,6 +978,23 @@ public sealed partial class MsfpEngine
             _log.LogInformation("msfp: this server was banned from a group: {Group} {Reason}", id, reason);
             effects.Add(() => Background(ct => DropGroupAsync(id, false, "banned", reason, ct)));
             return;
+        }
+
+        // The owner sums the list up once it keeps too many events above
+        // the line (groups section 3.7).
+        if (s.Owner == g.Me && g.Events.Count > CheckpointAbove && AboveLine(g) > CheckpointAbove)
+        {
+            effects.Add(() => Background(async ct =>
+            {
+                try
+                {
+                    await CheckpointAsync(id, ct).ConfigureAwait(false);
+                }
+                catch (MsfpException e)
+                {
+                    _log.LogInformation(e, "msfp: a checkpoint couldn't be signed: {Group}", id);
+                }
+            }));
         }
 
         // Links with servers no longer members lose this group as a source.

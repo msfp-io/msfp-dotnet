@@ -438,6 +438,14 @@ public sealed record GroupRecord
     [JsonPropertyName("held"), OmitEmpty]
     public List<StoredEvent>? Held { get; set; }
 
+    /// <summary>The selected checkpoint's state document, base64url (MSFP groups section 3.7).</summary>
+    [JsonPropertyName("document"), OmitEmpty]
+    public string? Document { get; set; }
+
+    /// <summary>Checkpoints that would be selected, kept aside until their state document comes (MSFP groups section 3.7).</summary>
+    [JsonPropertyName("waiting"), OmitEmpty]
+    public List<StoredEvent>? Waiting { get; set; }
+
     /// <summary>The mail carried.</summary>
     [JsonPropertyName("mail"), OmitEmpty]
     public List<StoredMail>? Mail { get; set; }

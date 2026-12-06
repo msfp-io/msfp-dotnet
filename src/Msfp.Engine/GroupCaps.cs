@@ -44,10 +44,15 @@ public sealed partial class MsfpEngine
 
     // GroupState.Compute for a group's envelopes, kept while they are the
     // same. The state and results are shared: only read.
-    private (GroupState State, IReadOnlyDictionary<string, GroupEventResult> Results) Compute(string id, IEnumerable<GroupEnvelope> envelopes)
+    private (GroupState State, IReadOnlyDictionary<string, GroupEventResult> Results) Compute(string id, IEnumerable<GroupEnvelope> envelopes, byte[]? doc)
     {
         var envs = envelopes.ToList();
         var key = EventsKey(envs);
+        if (doc is not null)
+        {
+            key = SHA256.HashData([.. key, .. doc]);
+        }
+
         GroupComputed? c;
         lock (_groupStates)
         {
@@ -57,7 +62,7 @@ public sealed partial class MsfpEngine
         if (c is null || !c.Key.AsSpan().SequenceEqual(key))
         {
             Interlocked.Increment(ref _computes);
-            var (s, results) = GroupState.Compute(id, envs);
+            var (s, results) = GroupState.Compute(id, envs, doc);
             c = new GroupComputed(key, s, results, s.Members.Values.Select(m => m.Key).ToHashSet(StringComparer.Ordinal));
             lock (_groupStates)
             {
@@ -70,7 +75,19 @@ public sealed partial class MsfpEngine
 
     // The state a group's kept events give (groups section 3.5), whatever
     // order they came in: computed once while they are the same.
-    private GroupState StateOf(GroupRecord g) => Compute(g.Id, KeptEvents(g).Select(Envelope)).State;
+    private GroupState StateOf(GroupRecord g) => Compute(g.Id, KeptEvents(g).Select(Envelope), DocOf(g)).State;
+
+    // A group's selected checkpoint's state document; null for none.
+    private static byte[]? DocOf(GroupRecord g) => string.IsNullOrEmpty(g.Document) ? null : Base64UrlText.Decode(g.Document);
+
+    // Drops the retired events a copy doesn't keep (groups section 3.7,
+    // "What a copy keeps").
+    private static void KeepStanding(GroupRecord g, IReadOnlyDictionary<string, GroupEventResult> results)
+    {
+        bool Drop(StoredEvent e) => results.GetValueOrDefault(StoredId(e)) is { Verdict: GroupVerdict.Retired, Standing: false };
+        g.Events.RemoveAll(Drop);
+        g.Held?.RemoveAll(Drop);
+    }
 
     // Drops what was kept of a group's state: it is no longer this server's.
     private void ForgetState(string id)
@@ -143,34 +160,50 @@ public sealed partial class MsfpEngine
     // A group's kept events counted for the caps of groups section 3.2.
     private sealed class EventCounts
     {
-        private readonly Dictionary<string, int> _member = new(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _day = new(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _profiles = new(StringComparer.Ordinal);
-        private int _all;
+        private readonly GroupState _s;
+        private int _all; // above the line, the owner events left out
 
-        public EventCounts(IEnumerable<StoredEvent> kept)
+        public EventCounts(IEnumerable<StoredEvent> kept, GroupState s)
         {
+            _s = s;
             foreach (var e in kept)
             {
                 Add(HeadOf(e));
             }
         }
 
+        private bool Owners(EventHead h) => h.Member == _s.Owner && GroupState.IsOwnerEventType(h.Type);
+
         public void Add(EventHead h)
         {
-            _all++;
-            _member[h.Member] = _member.GetValueOrDefault(h.Member) + 1;
-            _day[h.Day] = _day.GetValueOrDefault(h.Day) + 1;
-            if (h.Type == GroupEvents.Profile)
+            if (h.Seq > _s.Line(h.Member) && !Owners(h))
             {
-                _profiles[h.Day] = _profiles.GetValueOrDefault(h.Day) + 1;
+                _all++;
+            }
+
+            if (h.Type is not (GroupEvents.Checkpoint or GroupEvents.Left))
+            {
+                _day[h.Day] = _day.GetValueOrDefault(h.Day) + 1;
+                if (h.Type == GroupEvents.Profile)
+                {
+                    _profiles[h.Day] = _profiles.GetValueOrDefault(h.Day) + 1;
+                }
             }
         }
 
-        // Whether one more event fits the caps.
-        public bool Room(EventHead h) =>
-            _all < MaxGroupEvents && _member.GetValueOrDefault(h.Member) < MaxMemberEvents && _day.GetValueOrDefault(h.Day) < MaxMemberEventsPerDay &&
-            (h.Type != GroupEvents.Profile || _profiles.GetValueOrDefault(h.Day) < MaxMemberProfilesPerDay);
+        // Whether one more event fits the caps: a member's seq at most
+        // 10,000 above its line; the group's events above the line, owner
+        // events left out; and of a member's day, one more than it may sign,
+        // which keeps the proof of its overflow (groups section 3.2).
+        // Checkpoints, and a member's lowest left not replayed (exempt),
+        // count toward no cap.
+        public bool Room(EventHead h, bool exempt) =>
+            h.Type == GroupEvents.Checkpoint || exempt ||
+            (h.Seq - _s.Line(h.Member) <= MaxMemberEvents && (_all < MaxGroupEvents || Owners(h)) &&
+                (h.Type == GroupEvents.Left || (_day.GetValueOrDefault(h.Day) <= MaxMemberEventsPerDay &&
+                    (h.Type != GroupEvents.Profile || _profiles.GetValueOrDefault(h.Day) <= MaxMemberProfilesPerDay))));
     }
 
     // Events by member ID, then seq: the order the caps take a batch in,

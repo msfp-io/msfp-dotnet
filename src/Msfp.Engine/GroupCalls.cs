@@ -11,7 +11,7 @@ namespace Msfp;
 // groups.
 public sealed partial class MsfpEngine
 {
-    private static readonly string[] GroupSyncMembers = ["group", "have", "mail"];
+    private static readonly string[] GroupSyncMembers = ["group", "have", "mail", "checkpoint"];
     private static readonly string[] GroupPushMembers = ["group", "events", "mail"];
     private static readonly string[] GroupPairMembers = ["group", "answers", "address", "nextCommitment", "inbound"];
     private static readonly string[] GroupJoinMembers = ["secretHash", "proof"];
@@ -24,8 +24,11 @@ public sealed partial class MsfpEngine
     // Keeps what a member passed on: events (in any order, counted or not:
     // the state is their replay) and mail, within the caps of groups
     // sections 3.2 and 5; what was new is passed on to the others, but from.
-    // Gives how many events the caps left out.
-    internal async Task<int> ReceiveAsync(string id, IReadOnlyList<GroupEnvelope> events, IReadOnlyList<GroupEnvelope> mail, string from, CancellationToken ct)
+    // Gives how many events the caps left out. state is the state document
+    // a group-sync answer carried (null: none): a checkpoint that would be
+    // selected is kept with it, and waits for it otherwise (section 3.7).
+    internal async Task<int> ReceiveAsync(string id, IReadOnlyList<GroupEnvelope> events, IReadOnlyList<GroupEnvelope> mail, string from, CancellationToken ct,
+        string? state = null)
     {
         var newEvents = new List<StoredEvent>();
         var newMail = new List<StoredMail>();
@@ -52,29 +55,107 @@ public sealed partial class MsfpEngine
             var kept = KeptEvents(g).ToList();
             var known = kept.Select(StoredId).ToHashSet(StringComparer.Ordinal);
             var fresh = new List<(StoredEvent Event, EventHead Head)>();
-            foreach (var e in events)
+            void Offer(GroupEnvelope e, DateTimeOffset received)
             {
                 if (GroupEvents.Check(e, id, now) is { Kept: true, Event: { } ev } c && known.Add(c.Id))
                 {
-                    fresh.Add((new StoredEvent { Event = e.Event, Signature = e.Signature, Received = now }, new EventHead(ev.Member, ev.Type, ev.Seq, ev.Date)));
+                    fresh.Add((new StoredEvent { Event = e.Event, Signature = e.Signature, Received = received }, new EventHead(ev.Member, ev.Type, ev.Seq, ev.Date)));
                 }
+            }
+
+            foreach (var e in events)
+            {
+                Offer(e, now);
+            }
+
+            // The checkpoints that waited for their document are offered
+            // again, for as long as an event waits for what it needs.
+            var waiting = g.Waiting ?? [];
+            g.Waiting = null;
+            foreach (var w in waiting.Where(w => now - w.Received < GroupEvents.HeldFor))
+            {
+                Offer(Envelope(w), w.Received);
             }
 
             fresh = [.. fresh.OrderBy(f => f.Head, Comparer<EventHead>.Create(ByMemberSeq))];
 
+            // A checkpoint that would be selected is kept with its state
+            // document; until it comes, the copy takes no new checkpoint into
+            // account (section 3.7), and asks the member that passed it on.
+            // Who owns the group at each ownerSeq: from the events kept and
+            // those that came with it.
+            var doc = DocOf(g);
+            var given = string.IsNullOrEmpty(state) ? null : Base64UrlText.Decode(state);
+            if (given?.Length > StateDocument.MaxBytes)
+            {
+                given = null;
+            }
+
+            var withCps = kept.Select(Envelope).Concat(fresh.Where(f => f.Head.Type != GroupEvents.Checkpoint).Select(f => Envelope(f.Event))).ToList();
+            var waits = false;
+            fresh.RemoveAll(f =>
+            {
+                if (f.Head.Type != GroupEvents.Checkpoint)
+                {
+                    return false;
+                }
+
+                var env = Envelope(f.Event);
+                var sel = GroupState.Selected(GroupState.Checkpoints(id, [.. withCps, env]));
+                if (sel is not null && (doc is null || sel.State != StateDocument.Hash(doc)))
+                {
+                    if (given is not null && sel.State == StateDocument.Hash(given))
+                    {
+                        doc = given;
+                    }
+                    else
+                    {
+                        if ((g.Waiting?.Count ?? 0) < MaxWaiting)
+                        {
+                            (g.Waiting ??= []).Add(f.Event);
+                        }
+
+                        waits = true;
+                        return true;
+                    }
+                }
+
+                withCps.Add(env);
+                return false;
+            });
+            if (doc is not null)
+            {
+                g.Document = Base64UrlText.Encode(doc);
+            }
+
+            if (waits && state is null && from.Length > 0)
+            {
+                effects.Add(() => Background(async c =>
+                {
+                    PeerRecord? p = null;
+                    await _store.ReadAsync(async t => p = await t.PeerAsync(from).ConfigureAwait(false), c).ConfigureAwait(false);
+                    if (p is not null && p.State == PeerState.Paired)
+                    {
+                        await SyncWithAsync(id, p, c).ConfigureAwait(false);
+                    }
+                }));
+            }
+
             // The caps count events of their member's: forged ones, which the
             // state sets aside, count for nobody.
-            var (s, results) = Compute(id, kept.Concat(fresh.Select(f => f.Event)).Select(Envelope));
-            var counts = new EventCounts(kept);
+            var (s, results) = Compute(id, kept.Concat(fresh.Select(f => f.Event)).Select(Envelope), doc);
+            var lowLeft = LowestLefts(results);
+            var counts = new EventCounts(kept, s);
             var added = new List<StoredEvent>();
             foreach (var (e, head) in fresh)
             {
-                if (results.GetValueOrDefault(StoredId(e))?.Verdict == GroupVerdict.Forged)
+                var eid = StoredId(e);
+                if (results.GetValueOrDefault(eid) is { Verdict: GroupVerdict.Forged } or { Verdict: GroupVerdict.Retired, Standing: false })
                 {
                     continue;
                 }
 
-                if (!counts.Room(head))
+                if (!counts.Room(head, lowLeft.GetValueOrDefault(head.Member) == eid))
                 {
                     dropped++;
                     continue;
@@ -86,7 +167,8 @@ public sealed partial class MsfpEngine
 
             if (dropped > 0)
             {
-                (s, results) = Compute(id, kept.Concat(added).Select(Envelope));
+                (s, results) = Compute(id, kept.Concat(added).Select(Envelope), doc);
+                lowLeft = LowestLefts(results);
             }
 
             // Dropped: events not their member's, those that waited too long
@@ -101,20 +183,25 @@ public sealed partial class MsfpEngine
             {
                 var eid = StoredId(e);
                 var r = results.GetValueOrDefault(eid);
-                if (r?.Verdict == GroupVerdict.Forged)
+                if (r is { Verdict: GroupVerdict.Forged } or { Verdict: GroupVerdict.Retired, Standing: false })
                 {
+                    // Not its member's; or retired, and not what a copy
+                    // keeps (section 3.7).
                     isNew.Remove(eid);
                     continue;
                 }
 
-                if (r?.Verdict == GroupVerdict.Pending)
+                // A member's lowest left waits for its joined as long as it
+                // takes, outside every cap (section 3.2).
+                if (r?.Verdict == GroupVerdict.Pending && lowLeft.GetValueOrDefault(r.Event.Member) != eid)
                 {
                     if (now - e.Received >= GroupEvents.HeldFor)
                     {
                         continue;
                     }
 
-                    if (isNew.Contains(eid) && (pending >= MaxGroupPending || pendingOf.GetValueOrDefault(r.Event.Member) >= MaxMemberPending))
+                    if (isNew.Contains(eid) && r.Event.Type != GroupEvents.Checkpoint &&
+                        (pending >= MaxGroupPending || pendingOf.GetValueOrDefault(r.Event.Member) >= MaxMemberPending))
                     {
                         // A later sync brings it again.
                         isNew.Remove(eid);
@@ -143,6 +230,12 @@ public sealed partial class MsfpEngine
                 {
                     types.Add(r.Event.Type);
                 }
+            }
+
+            if (g.Events.Count != kept.Count + added.Count)
+            {
+                // Some left out after all: the state of what is kept.
+                (s, _) = Compute(id, g.Events.Select(Envelope), doc);
             }
 
             var senders = MailSenders(g.Mail ?? []);
@@ -582,18 +675,22 @@ public sealed partial class MsfpEngine
         for (var round = 0; round < 20; round++)
         {
             Dictionary<string, long> have = [];
+            var selected = "";
             List<string> mailIds = [];
             List<StoredEvent> kept = [];
             List<StoredMail> keptMail = [];
             await _store.ReadAsync(async tx =>
             {
                 var g = await GroupOfAsync(tx, id).ConfigureAwait(false);
-                have = StateOf(g).Have();
+                var st = StateOf(g);
+                have = st.Have();
+                selected = st.SelectedCheckpoint;
                 mailIds = (g.Mail ?? []).Select(m => m.Id).ToList();
                 kept = g.Events;
                 keptMail = g.Mail ?? [];
             }, ct).ConfigureAwait(false);
-            var body = JsonOut.Object(o => o.String("group", id).Object("have", HaveOut(have)).Strings("mail", mailIds.Count > 0 ? mailIds : null));
+            var body = JsonOut.Object(o => o.String("group", id).Object("have", HaveOut(have)).Strings("mail", mailIds.Count > 0 ? mailIds : null)
+                .String("checkpoint", selected.Length > 0 ? selected : null));
             var r = await CallAsync(p, CallGroupSync, body, ct, background: true).ConfigureAwait(false);
             if (r.Status != 200)
             {
@@ -604,8 +701,10 @@ public sealed partial class MsfpEngine
             List<GroupEnvelope> events, mail;
             Dictionary<string, long> theirs;
             bool more;
+            string? state;
             try
             {
+                state = ans.GetString("state");
                 events = ReadEnvelopes(ans.GetArray("events"));
                 mail = ReadEnvelopes(ans.GetArray("mail"));
                 theirs = ReadHave(ans.GetObject("have"));
@@ -616,7 +715,7 @@ public sealed partial class MsfpEngine
                 throw new MsfpException(MsfpError.Unreachable, e.Message, e);
             }
 
-            var dropped = await ReceiveAsync(id, events, mail, p.Id, ct).ConfigureAwait(false);
+            var dropped = await ReceiveAsync(id, events, mail, p.Id, ct, state ?? "").ConfigureAwait(false);
             // What it lacks: pushed back.
             var pushEvents = kept.Where(e => Head(e) is var (member, seq) && seq > theirs.GetValueOrDefault(member)).Take(MaxSyncEvents).ToList();
             if (pushEvents.Count > 0 && p.Inbound == Inbound.Yes)
@@ -669,10 +768,12 @@ public sealed partial class MsfpEngine
         string? id;
         Dictionary<string, long> have;
         List<string> mail;
+        string checkpoint;
         try
         {
             var body = StrictJson.ReadRequest(req.Body, GroupSyncMembers);
             id = body.GetString("group");
+            checkpoint = body.GetString("checkpoint") ?? "";
             have = ReadHave(body.GetObject("have"));
             mail = body.GetStrings("mail") ?? [];
         }
@@ -693,17 +794,29 @@ public sealed partial class MsfpEngine
         }
 
         // What the caller lacks, by member then seq, before the cap
-        // (section 8.1): the cap never leaves a gap in a member's events.
-        var lacks = g.Events.Select(e => (Event: e, Head: HeadOf(e))).Where(x => x.Head.Seq > have.GetValueOrDefault(x.Head.Member))
-            .OrderBy(x => x.Head, Comparer<EventHead>.Create(ByMemberSeq)).ToList();
+        // (section 8.1): the cap never leaves a gap in a member's events. A
+        // caller that selects another checkpoint gets this one's: its kept
+        // checkpoints and retired events first, with its state document,
+        // then each member's events from its line on.
+        var st = StateOf(g);
+        var other = checkpoint != st.SelectedCheckpoint;
+        var byMemberSeq = Comparer<EventHead>.Create(ByMemberSeq);
+        var heads = g.Events.Select(e => (Event: e, Head: HeadOf(e))).ToList();
+        var lacks = other
+            ? heads.Where(x => x.Head.Type == GroupEvents.Checkpoint).OrderBy(x => x.Head, byMemberSeq)
+                .Concat(heads.Where(x => x.Head.Type != GroupEvents.Checkpoint && x.Head.Seq <= st.Line(x.Head.Member)).OrderBy(x => x.Head, byMemberSeq))
+                .Concat(heads.Where(x => x.Head.Type != GroupEvents.Checkpoint && x.Head.Seq > st.Line(x.Head.Member)).OrderBy(x => x.Head, byMemberSeq))
+                .ToList()
+            : heads.Where(x => x.Head.Seq > have.GetValueOrDefault(x.Head.Member)).OrderBy(x => x.Head, byMemberSeq).ToList();
         var more = lacks.Count > MaxSyncEvents;
         var events = lacks.Take(MaxSyncEvents).Select(x => x.Event).ToList();
 
         var now = Now().ToUnixTimeSeconds();
         var lacking = (g.Mail ?? []).Where(m => !mail.Contains(m.Id) && m.Expires > now).ToList();
-        var ours = StateOf(g).Have();
+        var ours = st.Have();
         return Answer.Ok(JsonOut.Object(o => o
             .Objects("events", events, (w, e) => Envelope(e).WriteTo(w))
+            .String("state", other && !string.IsNullOrEmpty(g.Document) ? g.Document : null)
             .Objects("mail", lacking, (w, m) => Envelope(m).WriteTo(w))
             .Object("have", HaveOut(ours))
             .Bool("more", more)));

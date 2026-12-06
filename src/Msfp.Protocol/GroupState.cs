@@ -4,11 +4,11 @@ namespace Msfp.Protocol;
 
 /// <summary>
 /// What a group's kept events give (groups section 3.5): members, roles,
-/// settings, bans. <see cref="Compute"/> replays them in one order that
+/// settings, bans. <see cref="Compute(string, IEnumerable{GroupEnvelope})"/> replays them in one order that
 /// doesn't depend on how they arrived, so copies that kept the same events
 /// have the same state.
 /// </summary>
-public sealed class GroupState
+public sealed partial class GroupState
 {
     // At most this many replays while the cuts change (section 3.5, rule 3).
     private const int MaxRounds = 8;
@@ -24,6 +24,11 @@ public sealed class GroupState
     private readonly HashSet<string> _everMember = new(StringComparer.Ordinal); // named by a counted founded or joined
     private readonly Dictionary<string, long> _highest = new(StringComparer.Ordinal); // member -> its highest seq kept, whatever its verdict
     private Dictionary<string, int> _capRank = new(StringComparer.Ordinal); // joined event ID -> its rank in its inviter's UTC day
+    private readonly Dictionary<string, string> _outKind = new(StringComparer.Ordinal); // excluded -> "equivocation" or "overflow"
+    private readonly Dictionary<string, string> _latestProfile = new(StringComparer.Ordinal); // member -> its latest profile's ID
+    private Dictionary<string, long> _lines = new(StringComparer.Ordinal); // member -> its retirement line
+    private string _selected = ""; // the selected checkpoint's ID
+    private ReplayRules _rules = new(null, new Dictionary<string, long>(StringComparer.Ordinal), 0);
 
     /// <summary>The group's ID: its founded event's; "" before it.</summary>
     public string Id { get; private set; } = "";
@@ -58,7 +63,7 @@ public sealed class GroupState
     /// <summary>A banned server as it was a member, for the panels.</summary>
     public IReadOnlyDictionary<string, GroupMember> WasBanned => _wasBanned;
 
-    /// <summary>The members excluded for equivocation (groups section 3.2).</summary>
+    /// <summary>The members out of the group by a proof: equivocation or overflow (groups section 3.2).</summary>
     public IReadOnlyList<string> Excluded => _excluded;
 
     /// <summary>Whether the group is dissolved.</summary>
@@ -259,7 +264,11 @@ public sealed class GroupState
     /// after a seq whenever they come: the replay starts again with them
     /// applied from the start, until they no longer change.
     /// </remarks>
-    public static (GroupState State, IReadOnlyDictionary<string, GroupEventResult> Results) Compute(string group, IEnumerable<GroupEnvelope> envelopes)
+    public static (GroupState State, IReadOnlyDictionary<string, GroupEventResult> Results) Compute(string group, IEnumerable<GroupEnvelope> envelopes) =>
+        Compute(group, envelopes, null);
+
+    // The events of a group, read, once each, sorted by ID.
+    private static List<Entry> ReadEntries(string group, IEnumerable<GroupEnvelope> envelopes)
     {
         ArgumentNullException.ThrowIfNull(group);
         ArgumentNullException.ThrowIfNull(envelopes);
@@ -276,17 +285,14 @@ public sealed class GroupState
         }
 
         events.Sort((a, b) => string.CompareOrdinal(a.Id, b.Id));
+        return events;
+    }
 
-        // Only events signed with one of their member's keys are kept
-        // (section 3.2, item 4): the others are forged, set aside before
-        // the cap, the replay and the members' highest seq, ready or not.
-        var keys = MemberKeys(events);
-        var forged = events.Where(k => !keys[k.Event.Member].Contains(k.Event.Signer)).ToList();
-        events = events.Where(k => keys[k.Event.Member].Contains(k.Event.Signer)).ToList();
-
-        // The daily cap: each inviter's joined events of a UTC day, in date
-        // then ID order, among those kept (section 3.5); the ID order is
-        // the list's, and OrderBy is stable.
+    // The daily cap: each inviter's joined events of a UTC day, in date
+    // then ID order, among those kept (section 3.5); the ID order is the
+    // list's, and OrderBy is stable.
+    private static Dictionary<string, int> CapRanks(List<Entry> events)
+    {
         var capRank = new Dictionary<string, int>(StringComparer.Ordinal);
         var days = events.Where(k => k.Event.Type == GroupEvents.Joined)
             .GroupBy(k => k.Event.Member + " " + GroupEvents.Day(k.Event.Date), StringComparer.Ordinal);
@@ -299,20 +305,7 @@ public sealed class GroupState
             }
         }
 
-        var cuts = new Cuts();
-        var (s, results, next) = Replay(events, cuts, capRank);
-        for (var round = 1; round < MaxRounds && !next.SameAs(cuts); round++)
-        {
-            cuts = next;
-            (s, results, next) = Replay(events, cuts, capRank);
-        }
-
-        foreach (var k in forged)
-        {
-            results[k.Id] = new GroupEventResult(k.Event, GroupVerdict.Forged, "signer isn't one of its member's keys");
-        }
-
-        return (s, results);
+        return capRank;
     }
 
     // Each member's keys among the events (section 3.2, item 4): its member
@@ -355,12 +348,21 @@ public sealed class GroupState
 
     // Replays the events once, with the cuts applied from the start, and
     // gives the cuts its counted events make.
-    private static (GroupState State, Dictionary<string, GroupEventResult> Results, Cuts Next) Replay(List<Entry> events, Cuts cuts, Dictionary<string, int> capRank)
+    private static (GroupState State, Dictionary<string, GroupEventResult> Results, Cuts Next) Replay(List<Entry> events, Cuts cuts, Dictionary<string, int> capRank, ReplayRules rules)
     {
-        var s = new GroupState { _capRank = capRank };
+        var s = new GroupState { _capRank = capRank, _rules = rules };
+        if (rules.Base is { } b)
+        {
+            s.Restore(b);
+        }
+
         foreach (var (m, seq) in cuts.Banned)
         {
             s._bannedAt[m] = seq;
+        }
+
+        foreach (var (m, seq) in s._bannedAt)
+        {
             s._banCut[m] = seq;
         }
 
@@ -497,6 +499,13 @@ public sealed class GroupState
             return null; // pending: its joined hasn't counted yet
         }
 
+        if (ev.Type == GroupEvents.Checkpoint && id == _selected)
+        {
+            // The checkpoint the replay starts from: it changes nothing.
+            KeepEvent(ev);
+            return (GroupVerdict.Counted, "");
+        }
+
         (GroupVerdict, string)? Refuse(string why)
         {
             KeepEvent(ev);
@@ -520,14 +529,17 @@ public sealed class GroupState
         {
             if (other.Id != id && SignedByMember(other.Event))
             {
-                if (!Excluded.Contains(ev.Member))
-                {
-                    _excluded.Add(ev.Member);
-                    Remove(ev.Member);
-                }
-
+                Exclude(ev.Member, "equivocation");
                 return Refuse("equivocation: two events with one seq");
             }
+        }
+
+        // Overflow (section 3.2): from the proof's day on, none of the
+        // member's events counts, and it is out as if banned.
+        if (_rules.Overflow.TryGetValue(ev.Member, out var day) && ev.Date >= day)
+        {
+            Exclude(ev.Member, "overflow");
+            return Refuse("overflow: more events in a day than a member signs");
         }
 
         if (Dissolved)
@@ -576,6 +588,11 @@ public sealed class GroupState
             {
                 return Refuse("an owner event whose ownerSeq was taken");
             }
+
+            if (_rules.Frozen > 0 && ownerSeq >= _rules.Frozen && ev.Type != GroupEvents.Checkpoint)
+            {
+                return Refuse("the owner is frozen: a proof against its checkpoints");
+            }
         }
 
         var asOf = ev.AsOf ?? 0;
@@ -612,6 +629,9 @@ public sealed class GroupState
         KeepEvent(ev);
         return (GroupVerdict.Counted, "");
     }
+
+    /// <summary>Whether an event of the owner's of this type is an owner event: one with an ownerSeq.</summary>
+    public static bool IsOwnerEventType(string type) => IsOwnerEvent(type);
 
     private static bool IsOwnerEvent(string type) =>
         type is not (GroupEvents.Profile or GroupEvents.Rotated or GroupEvents.Revoked or GroupEvents.Left);
@@ -651,8 +671,13 @@ public sealed class GroupState
         bool Member(string? m) => m is not null && Members.ContainsKey(m);
         switch (ev.Type)
         {
+            case GroupEvents.Checkpoint:
+                // It changes nothing, and takes its ownerSeq (section 3.7).
+                return owner ? null : "checkpoints are the owner's";
+
             case GroupEvents.Profile:
             {
+                _latestProfile[ev.Member] = id;
                 var m = Members[ev.Member];
                 m.Name = Music.CleanText(ev.Name ?? "", PairingCode.MaxGroupName);
                 if (Base64UrlText.Decode(ev.EncryptionKey, 32) is { } k)
