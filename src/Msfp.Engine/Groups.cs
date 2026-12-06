@@ -147,6 +147,10 @@ public sealed partial class MsfpEngine
     private static readonly TimeSpan GroupSyncEvery = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan GroupSyncUncallable = TimeSpan.FromMinutes(5);
     private const int MaxSyncEvents = 500;
+
+    // How many events a group-sync answer carries at most; lowered by the
+    // tests, per engine.
+    internal int SyncPage { get; set; } = MaxSyncEvents;
     private const int MaxPushMail = 100;
 
     // The checkpoints kept aside until their document comes, at most

@@ -43,6 +43,21 @@ public sealed partial class MsfpEngine
         return GroupEvents.Sign(Current(), ev with { Group = id, Signer = me, Member = me }).Envelope;
     }
 
+    // Calls group-sync on a peer for a group, as the engine does.
+    internal async Task SyncWithForTestAsync(string group, string id, CancellationToken ct = default) =>
+        await SyncWithAsync(group, await PeerRecordAsync(id, ct).ConfigureAwait(false), ct).ConfigureAwait(false);
+
+    // Drops every event of this server's copy of a group, and its state
+    // document, and keeps the rest (its keys among them).
+    internal Task EmptyGroupForTestAsync(string id) => UpdateGroupAsync(id, g =>
+    {
+        g.Events = [];
+        g.Held = null;
+        g.Waiting = null;
+        g.Document = null;
+        g.Synced = null;
+    }, default);
+
     // This server's current key.
     internal byte[] PublicKeyForTest => Current().Public();
 

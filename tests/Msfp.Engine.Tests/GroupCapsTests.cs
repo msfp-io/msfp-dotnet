@@ -8,7 +8,7 @@ namespace Msfp.Tests;
 // kept while the events are the same, group-pair's admission a lookup,
 // expired and handled mail, dates that follow seqs, codes checked at use,
 // blocks kept until an operator accepts, unsettled pairings, group-sync's
-// order.
+// order and cursor.
 public sealed class GroupCapsTests
 {
     private static async Task<TestServer> ServerAsync(Network net, string name, FakeTime? clock = null) =>
@@ -371,5 +371,77 @@ public sealed class GroupCapsTests
         }).ToList();
         Assert.True(heads.Count >= 5);
         Assert.Equal(heads.OrderBy(h => h.Member, StringComparer.Ordinal).ThenBy(h => h.Seq).ToList(), heads);
+    }
+
+    // group-sync pages with a cursor (groups section 8.1): every event
+    // once, the state document on the first page, and a copy from nothing
+    // gets the whole list by group-sync alone.
+    [Fact]
+    public async Task GroupSyncCursor()
+    {
+        var net = new Network();
+        var clock = new FakeTime(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        // A alone signs more than a page of owner events (pages of 25
+        // here), which a copy keeps once retired. B joins after.
+        using var a = await ServerAsync(net, "A", clock);
+        var g = await a.Engine.CreateGroupAsync("Family");
+        a.Engine.SyncPage = 25;
+        for (var i = 0; i < 60; i++)
+        {
+            await a.Engine.SetGroupSettingsAsync(g.Id, $"Family {i}", GroupSettings.Default);
+        }
+
+        clock.Advance(TimeSpan.FromDays(31));
+        a.Engine.CheckpointAbove = 10;
+        using var b = await ServerAsync(net, "B", clock);
+        b.Engine.SyncPage = 25;
+        await JoinGroupAsync(a, b, g.Id);
+        await SettleAsync(a, b);
+        var ra = await a.Store.ReadAsync(async tx => await ((IGroupsTx)tx).GroupAsync(g.Id), default);
+        Assert.False(string.IsNullOrEmpty(ra!.Document), "no state document");
+        Assert.True(ra.Events.Count > 50, $"{ra.Events.Count} events kept");
+        static List<string> Ids(IEnumerable<GroupEnvelope> envs) =>
+            envs.Select(e => GroupEvents.Id(Base64UrlText.Decode(e.Event)!)).Order(StringComparer.Ordinal).ToList();
+        var all = Ids(await EnvelopesAsync(a, g.Id));
+
+        // Pages, by hand: every event once, the state document on the first.
+        var onA = (await PeerNamedAsync(b, "A"))!;
+        var got = new List<GroupEnvelope>();
+        string? after = null;
+        var pages = 0;
+        while (true)
+        {
+            var req = new JsonObject { ["group"] = g.Id, ["have"] = new JsonObject(), ["checkpoint"] = "another" };
+            if (after is not null)
+            {
+                req["after"] = after;
+            }
+
+            var (status, body) = await b.Engine.CallForTestAsync(onA.Id, "group-sync", System.Text.Encoding.UTF8.GetBytes(req.ToJsonString()));
+            Assert.Equal(200, status);
+            var ans = JsonNode.Parse(body)!;
+            Assert.Equal(pages == 0, ans["state"] is not null);
+            got.AddRange(ans["events"]!.AsArray().Select(e => new GroupEnvelope { Event = e!["event"]!.GetValue<string>(), Signature = e["signature"]!.GetValue<string>() }));
+            pages++;
+            if (ans["more"]?.GetValue<bool>() != true)
+            {
+                break;
+            }
+
+            after = ans["next"]?.GetValue<string>();
+            Assert.False(string.IsNullOrEmpty(after) || pages > 10, $"page {pages}: more without next");
+        }
+
+        Assert.True(pages >= 2, $"{pages} pages");
+        Assert.Equal(all, Ids(got));
+
+        // B's copy from nothing, by group-sync alone: it takes the
+        // checkpoint from the first page, and still gets the rest.
+        await b.Engine.EmptyGroupForTestAsync(g.Id);
+        await b.Engine.SyncWithForTestAsync(g.Id, onA.Id);
+        ra = await a.Store.ReadAsync(async tx => await ((IGroupsTx)tx).GroupAsync(g.Id), default);
+        var rb = await b.Store.ReadAsync(async tx => await ((IGroupsTx)tx).GroupAsync(g.Id), default);
+        Assert.Equal(Ids(await EnvelopesAsync(a, g.Id)), Ids(await EnvelopesAsync(b, g.Id)));
+        Assert.Equal(ra!.Document, rb!.Document);
     }
 }

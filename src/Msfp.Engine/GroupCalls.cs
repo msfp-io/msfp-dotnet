@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
@@ -11,7 +12,7 @@ namespace Msfp;
 // groups.
 public sealed partial class MsfpEngine
 {
-    private static readonly string[] GroupSyncMembers = ["group", "have", "mail", "checkpoint"];
+    private static readonly string[] GroupSyncMembers = ["group", "have", "mail", "checkpoint", "after"];
     private static readonly string[] GroupPushMembers = ["group", "events", "mail"];
     private static readonly string[] GroupPairMembers = ["group", "answers", "address", "nextCommitment", "inbound"];
     private static readonly string[] GroupJoinMembers = ["secretHash", "proof"];
@@ -670,8 +671,15 @@ public sealed partial class MsfpEngine
 
     // Calls group-sync on a peer for a group, keeps what it lacked, and
     // pushes it what it lacks; again while it says there is more.
+    //
+    // While the answer says there is more, it goes on from the answer's
+    // next, with the request it started with (groups section 8.1): its
+    // state may have changed meanwhile (a checkpoint taken from the first
+    // page), and the receiver's order must not.
     private async Task SyncWithAsync(string id, PeerRecord p, CancellationToken ct)
     {
+        (Dictionary<string, long> Have, List<string> Mail, string Checkpoint)? first = null;
+        string? after = null;
         for (var round = 0; round < 20; round++)
         {
             Dictionary<string, long> have = [];
@@ -689,8 +697,14 @@ public sealed partial class MsfpEngine
                 kept = g.Events;
                 keptMail = g.Mail ?? [];
             }, ct).ConfigureAwait(false);
-            var body = JsonOut.Object(o => o.String("group", id).Object("have", HaveOut(have)).Strings("mail", mailIds.Count > 0 ? mailIds : null)
-                .String("checkpoint", selected.Length > 0 ? selected : null));
+            if (after is null)
+            {
+                first = (have, mailIds, selected);
+            }
+
+            var (reqHave, reqMail, reqCheckpoint) = first!.Value;
+            var body = JsonOut.Object(o => o.String("group", id).Object("have", HaveOut(reqHave)).Strings("mail", reqMail.Count > 0 ? reqMail : null)
+                .String("checkpoint", reqCheckpoint.Length > 0 ? reqCheckpoint : null).String("after", after));
             var r = await CallAsync(p, CallGroupSync, body, ct, background: true).ConfigureAwait(false);
             if (r.Status != 200)
             {
@@ -701,7 +715,7 @@ public sealed partial class MsfpEngine
             List<GroupEnvelope> events, mail;
             Dictionary<string, long> theirs;
             bool more;
-            string? state;
+            string? state, next;
             try
             {
                 state = ans.GetString("state");
@@ -709,6 +723,7 @@ public sealed partial class MsfpEngine
                 mail = ReadEnvelopes(ans.GetArray("mail"));
                 theirs = ReadHave(ans.GetObject("have"));
                 more = ans.GetBool("more") == true;
+                next = ans.GetString("next");
             }
             catch (ProtocolException e)
             {
@@ -731,8 +746,16 @@ public sealed partial class MsfpEngine
             }
 
             await UpdateGroupAsync(id, g => g.Synced = Now(), ct).ConfigureAwait(false);
+            if (more && !string.IsNullOrEmpty(next))
+            {
+                after = next;
+                continue;
+            }
+
             // Events the caps left out for now (not ready yet) come with the
-            // next call, once what they wait for is kept (section 3.2).
+            // next call, once what they wait for is kept (section 3.2): a new
+            // request, from this copy's state now.
+            after = null;
             if (!more && (dropped == 0 || events.Count == dropped))
             {
                 return;
@@ -768,12 +791,13 @@ public sealed partial class MsfpEngine
         string? id;
         Dictionary<string, long> have;
         List<string> mail;
-        string checkpoint;
+        string checkpoint, after;
         try
         {
             var body = StrictJson.ReadRequest(req.Body, GroupSyncMembers);
             id = body.GetString("group");
             checkpoint = body.GetString("checkpoint") ?? "";
+            after = body.GetString("after") ?? "";
             have = ReadHave(body.GetObject("have"));
             mail = body.GetStrings("mail") ?? [];
         }
@@ -797,29 +821,90 @@ public sealed partial class MsfpEngine
         // (section 8.1): the cap never leaves a gap in a member's events. A
         // caller that selects another checkpoint gets this one's: its kept
         // checkpoints and retired events first, with its state document,
-        // then each member's events from its line on.
+        // then each member's events from its line on. With after, it goes on
+        // after the last event sent, in the same order.
         var st = StateOf(g);
-        var other = checkpoint != st.SelectedCheckpoint;
-        var byMemberSeq = Comparer<EventHead>.Create(ByMemberSeq);
-        var heads = g.Events.Select(e => (Event: e, Head: HeadOf(e))).ToList();
-        var lacks = other
-            ? heads.Where(x => x.Head.Type == GroupEvents.Checkpoint).OrderBy(x => x.Head, byMemberSeq)
-                .Concat(heads.Where(x => x.Head.Type != GroupEvents.Checkpoint && x.Head.Seq <= st.Line(x.Head.Member)).OrderBy(x => x.Head, byMemberSeq))
-                .Concat(heads.Where(x => x.Head.Type != GroupEvents.Checkpoint && x.Head.Seq > st.Line(x.Head.Member)).OrderBy(x => x.Head, byMemberSeq))
-                .ToList()
-            : heads.Where(x => x.Head.Seq > have.GetValueOrDefault(x.Head.Member)).OrderBy(x => x.Head, byMemberSeq).ToList();
-        var more = lacks.Count > MaxSyncEvents;
-        var events = lacks.Take(MaxSyncEvents).Select(x => x.Event).ToList();
+        var selected = st.SelectedCheckpoint;
+        var other = checkpoint != selected;
+        var from = SyncPos.Read(after, selected);
+        var lacks = new List<(StoredEvent Event, SyncPos Pos)>();
+        foreach (var e in g.Events)
+        {
+            var h = HeadOf(e);
+            int part;
+            if (other && h.Type == GroupEvents.Checkpoint)
+            {
+                part = 0;
+            }
+            else if (other && h.Seq <= st.Line(h.Member))
+            {
+                part = 1;
+            }
+            else if (other || h.Seq > have.GetValueOrDefault(h.Member))
+            {
+                part = 2;
+            }
+            else
+            {
+                continue;
+            }
+
+            var pos = new SyncPos(part, h.Member, h.Seq, StoredId(e));
+            if (from is null || pos.CompareTo(from.Value) > 0)
+            {
+                lacks.Add((e, pos));
+            }
+        }
+
+        lacks.Sort((x, y) => x.Pos.CompareTo(y.Pos));
+        var more = lacks.Count > SyncPage;
+        var events = lacks.Take(SyncPage).Select(x => x.Event).ToList();
+        var next = more ? lacks[SyncPage - 1].Pos.Cursor(selected) : null;
 
         var now = Now().ToUnixTimeSeconds();
         var lacking = (g.Mail ?? []).Where(m => !mail.Contains(m.Id) && m.Expires > now).ToList();
         var ours = st.Have();
         return Answer.Ok(JsonOut.Object(o => o
             .Objects("events", events, (w, e) => Envelope(e).WriteTo(w))
-            .String("state", other && !string.IsNullOrEmpty(g.Document) ? g.Document : null)
+            .String("state", other && from is null && !string.IsNullOrEmpty(g.Document) ? g.Document : null)
             .Objects("mail", lacking, (w, m) => Envelope(m).WriteTo(w))
             .Object("have", HaveOut(ours))
-            .Bool("more", more)));
+            .Bool("more", more)
+            .String("next", next)));
+    }
+
+    // An event's place in a group-sync answer's order: its part (0 the
+    // checkpoints, 1 the retired events, 2 the others), member, seq and ID.
+    // A cursor (groups section 8.1, next) names the last one sent, with the
+    // selected checkpoint it was sent under: the receiver keeps nothing
+    // between calls.
+    private readonly record struct SyncPos(int Part, string Member, long Seq, string Id) : IComparable<SyncPos>
+    {
+        public int CompareTo(SyncPos o)
+        {
+            var c = Part.CompareTo(o.Part);
+            c = c != 0 ? c : string.CompareOrdinal(Member, o.Member);
+            c = c != 0 ? c : Seq.CompareTo(o.Seq);
+            return c != 0 ? c : string.CompareOrdinal(Id, o.Id);
+        }
+
+        public string Cursor(string selected) =>
+            string.Join('.', Part.ToString(CultureInfo.InvariantCulture), Member, Seq.ToString(CultureInfo.InvariantCulture), Id, selected);
+
+        // A cursor this server gave, under the checkpoint it selects now;
+        // null when it can't go on from it.
+        public static SyncPos? Read(string c, string selected)
+        {
+            var f = c.Split('.');
+            if (f.Length != 5 || f[4] != selected ||
+                !int.TryParse(f[0], NumberStyles.None, CultureInfo.InvariantCulture, out var part) || part > 2 ||
+                !long.TryParse(f[2], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var seq))
+            {
+                return null;
+            }
+
+            return new SyncPos(part, f[1], seq, f[3]);
+        }
     }
 
     // group-push (groups section 8.2).
