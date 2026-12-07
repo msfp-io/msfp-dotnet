@@ -804,6 +804,14 @@ public sealed partial class GroupState
             return null;
         }
 
+        // The owner's: signed by the owner at its ownerSeq with one of its
+        // keys, as the copy's events and those covered say. Any member can
+        // sign a checkpoint; only the owner's prove anything against it.
+        if (!Checkpoints(group, [.. own, .. covered, cp]).Any(x => x.Id == c.Id))
+        {
+            return null;
+        }
+
         // The copy's events at or below the from document's seqs: the keys,
         // and what the replay from that document reads of the members.
         foreach (var e in own)

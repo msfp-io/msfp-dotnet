@@ -248,6 +248,13 @@ public sealed class GroupCapsTests
         var mine = envs.Where(e => GroupEvents.Read(e) is var (ev, _, _) && ev.Member == me).ToList(); // what it covers
         Assert.False(GroupState.WrongDocument(g.Id, envs, Cp(doc), doc, null, null, mine)); // the honest one proves nothing
         Assert.True(GroupState.WrongDocument(g.Id, envs, Cp(bad), bad, null, null, mine));
+        // The same checkpoint signed by B, a member: no proof against A.
+        var forged = b.Engine.SignGroupEventForTest(g.Id, new GroupEvent
+        {
+            Type = GroupEvents.Checkpoint, Seq = 1000, Date = clock.GetUtcNow().ToUnixTimeSeconds(), OwnerSeq = s.OwnerSeq + 1,
+            Watermarks = wm, State = StateDocument.Hash(bad), Covered = covered,
+        });
+        Assert.Null(GroupState.WrongDocument(g.Id, envs, forged, bad, null, null, mine));
 
         await b.Engine.ReceiveAsync(g.Id, [Cp(bad)], [], "", default, Base64UrlText.Encode(bad));
         await SettleAsync(a, b, n);

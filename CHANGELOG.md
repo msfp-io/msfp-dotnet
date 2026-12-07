@@ -59,7 +59,9 @@
   a `group-push` to its paired members; a member that lacks it fetches it
   with the new `group-proof` call (the checkpoints and documents first,
   then the covered events by pages), checks it, keeps it and names it in
-  turn. A copy keeps one, the lowest `ownerSeq`. `group-push` now reads
+  turn. A copy keeps one, the lowest `ownerSeq`. Only a checkpoint the owner
+  signed at its `ownerSeq` proves anything: a fetched proof about
+  another's is dropped. `group-push` now reads
   `proofs` (before, a push that named one was refused as invalid). In
   Msfp.Protocol: `GroupState.WrongDocument`, `ComputeFrozen`,
   `CheckpointOf`, `Checkpoint.From` and `Covered`; the vectors'
