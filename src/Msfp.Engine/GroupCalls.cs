@@ -13,7 +13,7 @@ namespace Msfp;
 public sealed partial class MsfpEngine
 {
     private static readonly string[] GroupSyncMembers = ["group", "have", "mail", "checkpoint", "after"];
-    private static readonly string[] GroupPushMembers = ["group", "events", "mail"];
+    private static readonly string[] GroupPushMembers = ["group", "events", "mail", "proofs"];
     private static readonly string[] GroupPairMembers = ["group", "answers", "address", "nextCommitment", "inbound"];
     private static readonly string[] GroupJoinMembers = ["secretHash", "proof"];
 
@@ -86,6 +86,7 @@ public sealed partial class MsfpEngine
             // Who owns the group at each ownerSeq: from the events kept and
             // those that came with it.
             var doc = DocOf(g);
+            var oldDoc = doc;
             var given = string.IsNullOrEmpty(state) ? null : Base64UrlText.Decode(state);
             if (given?.Length > StateDocument.MaxBytes)
             {
@@ -129,6 +130,16 @@ public sealed partial class MsfpEngine
                 g.Document = Base64UrlText.Encode(doc);
             }
 
+            // A checkpoint selected now, whose covered events and starting
+            // document the copy holds: a wrong document is a proof against
+            // the owner, kept and named (groups section 3.7).
+            if (doc is not null && (oldDoc is null || !doc.AsSpan().SequenceEqual(oldDoc)) &&
+                FindWrong(id, [.. kept, .. fresh.Select(f => f.Event)], oldDoc, doc) is { } wrong && (g.Wrong is null || wrong.OwnerSeq < g.Wrong.OwnerSeq))
+            {
+                g.Wrong = wrong;
+                effects.Add(() => Background(c => AnnounceProofAsync(id, "", c)));
+            }
+
             if (waits && state is null && from.Length > 0)
             {
                 effects.Add(() => Background(async c =>
@@ -144,7 +155,7 @@ public sealed partial class MsfpEngine
 
             // The caps count events of their member's: forged ones, which the
             // state sets aside, count for nobody.
-            var (s, results) = Compute(id, kept.Concat(fresh.Select(f => f.Event)).Select(Envelope), doc);
+            var (s, results) = Compute(id, kept.Concat(fresh.Select(f => f.Event)).Select(Envelope), doc, FrozenOf(g));
             var lowLeft = LowestLefts(results);
             var counts = new EventCounts(kept, s);
             var added = new List<StoredEvent>();
@@ -168,7 +179,7 @@ public sealed partial class MsfpEngine
 
             if (dropped > 0)
             {
-                (s, results) = Compute(id, kept.Concat(added).Select(Envelope), doc);
+                (s, results) = Compute(id, kept.Concat(added).Select(Envelope), doc, FrozenOf(g));
                 lowLeft = LowestLefts(results);
             }
 
@@ -236,7 +247,7 @@ public sealed partial class MsfpEngine
             if (g.Events.Count != kept.Count + added.Count)
             {
                 // Some left out after all: the state of what is kept.
-                (s, _) = Compute(id, g.Events.Select(Envelope), doc);
+                (s, _) = Compute(id, g.Events.Select(Envelope), doc, FrozenOf(g));
             }
 
             var senders = MailSenders(g.Mail ?? []);
@@ -716,8 +727,10 @@ public sealed partial class MsfpEngine
             Dictionary<string, long> theirs;
             bool more;
             string? state, next;
+            List<string> proofs;
             try
             {
+                proofs = ans.GetStrings("proofs") ?? [];
                 state = ans.GetString("state");
                 events = ReadEnvelopes(ans.GetArray("events"));
                 mail = ReadEnvelopes(ans.GetArray("mail"));
@@ -731,6 +744,11 @@ public sealed partial class MsfpEngine
             }
 
             var dropped = await ReceiveAsync(id, events, mail, p.Id, ct, state ?? "").ConfigureAwait(false);
+            if (proofs.Count is > 0 and <= MaxProofsNamed)
+            {
+                await FetchProofsAsync(id, p, proofs, ct).ConfigureAwait(false);
+            }
+
             // What it lacks: pushed back.
             var pushEvents = kept.Where(e => Head(e) is var (member, seq) && seq > theirs.GetValueOrDefault(member)).Take(MaxSyncEvents).ToList();
             if (pushEvents.Count > 0 && p.Inbound == Inbound.Yes)
@@ -870,7 +888,8 @@ public sealed partial class MsfpEngine
             .Objects("mail", lacking, (w, m) => Envelope(m).WriteTo(w))
             .Object("have", HaveOut(ours))
             .Bool("more", more)
-            .String("next", next)));
+            .String("next", next)
+            .Strings("proofs", g.Wrong is null ? null : ProofIds(g))));
     }
 
     // An event's place in a group-sync answer's order: its part (0 the
@@ -912,13 +931,15 @@ public sealed partial class MsfpEngine
     {
         string? id;
         List<GroupEnvelope> events, mail;
+        List<string> proofs;
         try
         {
             var body = StrictJson.ReadRequest(req.Body, GroupPushMembers);
             id = body.GetString("group");
             var e = body.GetArray("events");
             var m = body.GetArray("mail");
-            if (e?.Count > MaxSyncEvents || m?.Count > MaxPushMail)
+            proofs = body.GetStrings("proofs") ?? [];
+            if (e?.Count > MaxSyncEvents || m?.Count > MaxPushMail || proofs.Count > MaxProofsNamed)
             {
                 return Answer.Refuse(ProblemType.Invalid);
             }
@@ -944,6 +965,12 @@ public sealed partial class MsfpEngine
         catch (MsfpException e) when (e.Code != MsfpError.Internal)
         {
             return Answer.Refuse(ProblemType.NotFound);
+        }
+
+        if (proofs.Count > 0)
+        {
+            var peer = req.Peer!;
+            Background(c => FetchProofsAsync(id!, peer, proofs, c));
         }
 
         if (co.Via == req.Peer!.Id)

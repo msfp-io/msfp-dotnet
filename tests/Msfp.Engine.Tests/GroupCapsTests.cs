@@ -171,6 +171,7 @@ public sealed class GroupCapsTests
             Assert.All(retired, x => Assert.True(x.Standing));
             var v = await c.Engine.GroupAsync(g.Id);
             Assert.Equal(("Family, summed up", 3), (v.Name, v.Members.Count));
+            Assert.Null(r.Wrong); // an honest checkpoint proves nothing
         }
 
         Assert.Single(docs.Distinct());
@@ -179,12 +180,102 @@ public sealed class GroupCapsTests
         await SettleAsync(a, b, n);
         Assert.Equal("Family, after", (await b.Engine.GroupAsync(g.Id)).Name);
         Assert.Equal("Family, after", (await n.Engine.GroupAsync(g.Id)).Name);
+        // A later checkpoint starts from the one selected before, which its
+        // from names: the copies replay its covered events from that
+        // document, and find nothing wrong.
+        for (var i = 0; i < 20; i++)
+        {
+            await a.Engine.SetGroupSettingsAsync(g.Id, $"Family again {i}", GroupSettings.Default);
+        }
+
+        await SettleAsync(a, b, n);
+        clock.Advance(TimeSpan.FromDays(31));
+        await a.Engine.SetGroupSettingsAsync(g.Id, "Family, summed up twice", GroupSettings.Default);
+        await SettleAsync(a, b, n);
+        var sel = GroupState.Selected(GroupState.Checkpoints(g.Id, await EnvelopesAsync(a, g.Id)))!;
+        Assert.NotEqual("", sel.From);
+        Assert.NotEqual(sel.Id, sel.From);
+        foreach (var c in new[] { a, b, n })
+        {
+            var r = await c.Store.ReadAsync(async tx => await ((IGroupsTx)tx).GroupAsync(g.Id), default);
+            Assert.Null(r!.Wrong);
+            Assert.Equal("Family, summed up twice", (await c.Engine.GroupAsync(g.Id)).Name);
+        }
+
         // A newcomer's copy, from nothing: group-sync gives it the checkpoint
         // and its document, and the same state.
         using var newcomer = await ServerAsync(net, "C", clock);
         await JoinGroupAsync(a, newcomer, g.Id, b, n);
         var vc = await newcomer.Engine.GroupAsync(g.Id);
-        Assert.Equal(("Family, after", 4), (vc.Name, vc.Members.Count));
+        Assert.Equal(("Family, summed up twice", 4), (vc.Name, vc.Members.Count));
+    }
+
+    // A checkpoint over a wrong document (groups section 3.7): B, which
+    // holds every event it covers, finds it and names it; N fetches it from B
+    // with group-proof and checks it; A's own copy takes it too. Each freezes
+    // the owner: its later events don't count.
+    [Fact]
+    public async Task WrongDocument()
+    {
+        var net = new Network();
+        var clock = new FakeTime(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var (a, b, n, g) = await TrioAsync(net, clock);
+        using var _a = a;
+        using var _b = b;
+        using var _n = n;
+        for (var i = 0; i < 5; i++)
+        {
+            await a.Engine.SetGroupSettingsAsync(g.Id, $"Family {i}", GroupSettings.Default);
+        }
+
+        await SettleAsync(a, b, n);
+        clock.Advance(TimeSpan.FromDays(31));
+
+        // A sums its own events up, then signs over a document renamed.
+        var envs = await EnvelopesAsync(a, g.Id);
+        var (s, _) = GroupState.Compute(g.Id, envs, null);
+        var me = Base64UrlText.Encode(a.Engine.PublicKeyForTest);
+        var wm = new Dictionary<string, long>(StringComparer.Ordinal) { [me] = s.Highest(me) };
+        var (doc, covered) = GroupState.CheckpointDocument(g.Id, envs, null, wm, s.OwnerSeq + 1);
+        var bad = System.Text.Encoding.UTF8.GetBytes(System.Text.Encoding.UTF8.GetString(doc)
+            .Replace("\"name\":\"Family 4\"", "\"name\":\"Family, as A alone says\"", StringComparison.Ordinal));
+        Assert.False(bad.AsSpan().SequenceEqual(doc));
+        GroupEnvelope Cp(byte[] d) => a.Engine.SignGroupEventForTest(g.Id, new GroupEvent
+        {
+            Type = GroupEvents.Checkpoint, Seq = s.Highest(me) + 1, Date = clock.GetUtcNow().ToUnixTimeSeconds(), OwnerSeq = s.OwnerSeq + 1,
+            Watermarks = wm, State = StateDocument.Hash(d), Covered = covered,
+        });
+        var mine = envs.Where(e => GroupEvents.Read(e) is var (ev, _, _) && ev.Member == me).ToList(); // what it covers
+        Assert.False(GroupState.WrongDocument(g.Id, envs, Cp(doc), doc, null, null, mine)); // the honest one proves nothing
+        Assert.True(GroupState.WrongDocument(g.Id, envs, Cp(bad), bad, null, null, mine));
+
+        await b.Engine.ReceiveAsync(g.Id, [Cp(bad)], [], "", default, Base64UrlText.Encode(bad));
+        await SettleAsync(a, b, n);
+        foreach (var c in new[] { a, b, n })
+        {
+            var r = await c.Store.ReadAsync(async tx => await ((IGroupsTx)tx).GroupAsync(g.Id), default);
+            Assert.NotNull(r!.Wrong);
+            Assert.Equal(s.OwnerSeq + 1, r.Wrong.OwnerSeq);
+            Assert.NotEmpty(r.Wrong.Events);
+        }
+
+        // Frozen everywhere: A refuses its own owner event; one signed by
+        // hand counts on no copy.
+        await Assert.ThrowsAsync<MsfpException>(() => a.Engine.SetGroupSettingsAsync(g.Id, "Family, after", GroupSettings.Default));
+        var after = a.Engine.SignGroupEventForTest(g.Id, new GroupEvent
+        {
+            Type = GroupEvents.Settings, Seq = s.Highest(me) + 2, Date = clock.GetUtcNow().ToUnixTimeSeconds(), OwnerSeq = s.OwnerSeq + 2,
+            Name = "Family, after",
+        });
+        foreach (var c in new[] { b, n })
+        {
+            await c.Engine.ReceiveAsync(g.Id, [after], [], "", default);
+            Assert.NotEqual("Family, after", (await c.Engine.GroupAsync(g.Id)).Name);
+            // Unfrozen, the same events would rename it.
+            var r = await c.Store.ReadAsync(async tx => await ((IGroupsTx)tx).GroupAsync(g.Id), default);
+            var (unfrozen, _) = GroupState.ComputeFrozen(g.Id, [.. await EnvelopesAsync(c, g.Id), after], Base64UrlText.Decode(r!.Document!), 0);
+            Assert.Equal("Family, after", unfrozen.Name);
+        }
     }
 
     // group-pair's admission is a lookup in the members' keys, never a

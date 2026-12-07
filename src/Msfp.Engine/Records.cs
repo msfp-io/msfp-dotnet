@@ -446,6 +446,10 @@ public sealed record GroupRecord
     [JsonPropertyName("waiting"), OmitEmpty]
     public List<StoredEvent>? Waiting { get; set; }
 
+    /// <summary>The proof of a wrong document this copy holds, the lowest ownerSeq's: the owner is frozen from it on (MSFP groups section 3.7).</summary>
+    [JsonPropertyName("wrong"), OmitEmpty]
+    public WrongProof? Wrong { get; set; }
+
     /// <summary>The mail carried.</summary>
     [JsonPropertyName("mail"), OmitEmpty]
     public List<StoredMail>? Mail { get; set; }

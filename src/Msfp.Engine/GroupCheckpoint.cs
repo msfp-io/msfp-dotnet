@@ -47,7 +47,7 @@ public sealed partial class MsfpEngine
 
     // A group's events kept above the line.
     private int AboveLine(GroupRecord g) =>
-        Compute(g.Id, KeptEvents(g).Select(Envelope), DocOf(g)).Results.Values.Count(r => r.Verdict is not (GroupVerdict.Retired or GroupVerdict.Forged));
+        Compute(g.Id, KeptEvents(g).Select(Envelope), DocOf(g), FrozenOf(g)).Results.Values.Count(r => r.Verdict is not (GroupVerdict.Retired or GroupVerdict.Forged));
 
     // The watermarks of this server's next checkpoint, the members in the
     // order they are raised: the owner first, with all its events (its
@@ -111,7 +111,7 @@ public sealed partial class MsfpEngine
                 var g = await GroupOfAsync(tx, id).ConfigureAwait(false);
                 var doc = DocOf(g);
                 var envs = KeptEvents(g).Select(Envelope).ToList();
-                var (s, results) = Compute(id, envs, doc);
+                var (s, results) = Compute(id, envs, doc, FrozenOf(g));
                 if (s.Owner != g.Me)
                 {
                     throw new MsfpException(MsfpError.NoRight);
@@ -151,7 +151,7 @@ public sealed partial class MsfpEngine
                         continue; // over 4,096 bytes: fewer members
                     }
 
-                    var (next, res) = Compute(id, [.. envs, env], state);
+                    var (next, res) = Compute(id, [.. envs, env], state, FrozenOf(g));
                     if (res.GetValueOrDefault(eid) is not { Verdict: GroupVerdict.Counted } || next.SelectedCheckpoint != eid)
                     {
                         throw new MsfpException(MsfpError.NoRight, "the checkpoint doesn't count: " + res.GetValueOrDefault(eid)?.Reason);

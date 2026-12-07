@@ -49,8 +49,21 @@
   Its document counts proofs and the caps of a day among its own events
   only: an overflow above the watermarks takes its member out in the
   replays that follow, not in the document, and no retired event counts
-  in it. Finding, passing on and fetching the proof itself (`proofs`,
-  `group-proof`) isn't here yet.
+  in it.
+- The wrong-document proof (msfp-spec efb38d0 to b91947e, decisions 14 to
+  17; groups 3.7, 6, 8.5), as msfp-go. A copy that selects a checkpoint
+  while holding every event it covers and the document it started from
+  replays them; when they don't give its document, it keeps the proof
+  (the group record's new `wrong`) and freezes the owner from that
+  `ownerSeq` on. It names it in `proofs`, in `group-sync` answers and in
+  a `group-push` to its paired members; a member that lacks it fetches it
+  with the new `group-proof` call (the checkpoints and documents first,
+  then the covered events by pages), checks it, keeps it and names it in
+  turn. A copy keeps one, the lowest `ownerSeq`. `group-push` now reads
+  `proofs` (before, a push that named one was refused as invalid). In
+  Msfp.Protocol: `GroupState.WrongDocument`, `ComputeFrozen`,
+  `CheckpointOf`, `Checkpoint.From` and `Covered`; the vectors'
+  `wrongDocument` cases are tested.
 - MSFP Media's owner's decisions 14 to 19 of 2026-11-29 (vectors from
   msfp-media 1e50e99): a requested `versionId`, in `play` and in a music
   queue entry, may be any string; one that names none of the copies,

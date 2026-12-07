@@ -326,7 +326,7 @@ public sealed partial class MsfpEngine
         }
 
         var (env, id) = GroupEvents.Sign(key, ev);
-        var (next, results) = Compute(ev.Type == GroupEvents.Founded ? id : g.Id, KeptEvents(g).Select(Envelope).Append(env), DocOf(g));
+        var (next, results) = Compute(ev.Type == GroupEvents.Founded ? id : g.Id, KeptEvents(g).Select(Envelope).Append(env), DocOf(g), FrozenOf(g));
         if (results.GetValueOrDefault(id) is not { Verdict: GroupVerdict.Counted })
         {
             throw new MsfpException(MsfpError.NoRight, results.GetValueOrDefault(id)?.Reason ?? "");

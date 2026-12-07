@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using Msfp.Protocol;
@@ -44,13 +45,19 @@ public sealed partial class MsfpEngine
 
     // GroupState.Compute for a group's envelopes, kept while they are the
     // same. The state and results are shared: only read.
-    private (GroupState State, IReadOnlyDictionary<string, GroupEventResult> Results) Compute(string id, IEnumerable<GroupEnvelope> envelopes, byte[]? doc)
+    private (GroupState State, IReadOnlyDictionary<string, GroupEventResult> Results) Compute(string id, IEnumerable<GroupEnvelope> envelopes, byte[]? doc,
+        long frozen)
     {
         var envs = envelopes.ToList();
         var key = EventsKey(envs);
         if (doc is not null)
         {
             key = SHA256.HashData([.. key, .. doc]);
+        }
+
+        if (frozen > 0)
+        {
+            key = SHA256.HashData([.. key, .. Encoding.ASCII.GetBytes(frozen.ToString(CultureInfo.InvariantCulture))]);
         }
 
         GroupComputed? c;
@@ -62,7 +69,7 @@ public sealed partial class MsfpEngine
         if (c is null || !c.Key.AsSpan().SequenceEqual(key))
         {
             Interlocked.Increment(ref _computes);
-            var (s, results) = GroupState.Compute(id, envs, doc);
+            var (s, results) = GroupState.ComputeFrozen(id, envs, doc, frozen);
             c = new GroupComputed(key, s, results, s.Members.Values.Select(m => m.Key).ToHashSet(StringComparer.Ordinal));
             lock (_groupStates)
             {
@@ -75,7 +82,7 @@ public sealed partial class MsfpEngine
 
     // The state a group's kept events give (groups section 3.5), whatever
     // order they came in: computed once while they are the same.
-    private GroupState StateOf(GroupRecord g) => Compute(g.Id, KeptEvents(g).Select(Envelope), DocOf(g)).State;
+    private GroupState StateOf(GroupRecord g) => Compute(g.Id, KeptEvents(g).Select(Envelope), DocOf(g), FrozenOf(g)).State;
 
     // A group's selected checkpoint's state document; null for none.
     private static byte[]? DocOf(GroupRecord g) => string.IsNullOrEmpty(g.Document) ? null : Base64UrlText.Decode(g.Document);

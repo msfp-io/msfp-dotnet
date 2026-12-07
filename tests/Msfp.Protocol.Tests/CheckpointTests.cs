@@ -106,6 +106,25 @@ public sealed class CheckpointTests
         Assert.Equal(full.Members.Keys.Order(StringComparer.Ordinal), plain.Members.Keys.Order(StringComparer.Ordinal));
     }
 
+    // The vectors' wrong documents: the first checkpoint's covered events,
+    // replayed from founded, give its own document and not a renamed one.
+    // The copy holds nothing else: the events carry their keys.
+    [Fact]
+    public void WrongDocumentVectors()
+    {
+        var (v, group, _) = Load();
+        var cases = v["wrongDocument"]!.AsArray().Select(c => c!.AsObject()).ToList();
+        Assert.NotEmpty(cases);
+        foreach (var c in cases)
+        {
+            var cps = c["checkpoints"]!.AsArray().Select(e => Env(e!.AsObject())).ToList();
+            var covered = c["events"]!.AsArray().Select(e => Env(e!.AsObject())).ToList();
+            var wrong = GroupState.WrongDocument(group, [], cps[0], System.Text.Encoding.UTF8.GetBytes(c.Str("document")),
+                cps.Count > 1 ? cps[1] : null, null, covered);
+            Assert.True(wrong == c["wrong"]!.GetValue<bool>(), $"{c.Str("name")}: wrong {wrong}");
+        }
+    }
+
     // A checkpoint's document counts proofs among its own events only
     // (groups section 3.7, "Making one"; decisions 15 and 17): B overflows
     // the day after its watermark, which takes it out of the state, not out

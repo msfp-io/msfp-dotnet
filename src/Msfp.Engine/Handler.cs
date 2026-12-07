@@ -38,7 +38,7 @@ public sealed partial class MsfpEngine
         new(StringComparer.Ordinal)
         {
             CallPair, CallHello, CallRotate, CallRevoke, CallLibraries, CallTitles, CallImage, CallPlay, CallProgress, CallStop, CallPreviews, CallLyrics,
-            CallGroupSync, CallGroupPush, CallGroupPair, CallGroupJoin,
+            CallGroupSync, CallGroupPush, CallGroupPair, CallGroupJoin, CallGroupProof,
         };
 
     /// <summary>
@@ -146,6 +146,7 @@ public sealed partial class MsfpEngine
         CallGroupPush => await GroupPushServedAsync(req, ct).ConfigureAwait(false),
         CallGroupPair => await GroupPairServedAsync(req, ct).ConfigureAwait(false),
         CallGroupJoin => await GroupJoinServedAsync(req, ct).ConfigureAwait(false),
+        CallGroupProof => await GroupProofServedAsync(req, ct).ConfigureAwait(false),
         _ => Answer.Refuse(ProblemType.NotSupported),
     };
 

@@ -10,6 +10,12 @@ namespace Msfp.Protocol;
 /// <param name="Watermarks">Per member it raises, a seq of at least 1.</param>
 public sealed record Checkpoint(string Id, long OwnerSeq, string State, IReadOnlyDictionary<string, long> Watermarks)
 {
+    /// <summary>The ID of the checkpoint it started from; "": founded.</summary>
+    public string From { get; init; } = "";
+
+    /// <summary>SHA-256 of the IDs of the events it covers, base64url.</summary>
+    public string Covered { get; init; } = "";
+
     /// <summary>Whether this one is selected before other: the higher ownerSeq, then the lower ID.</summary>
     public bool Before(Checkpoint other)
     {
@@ -123,10 +129,23 @@ public sealed partial class GroupState
     public static (GroupState State, IReadOnlyDictionary<string, GroupEventResult> Results) Compute(string group, IEnumerable<GroupEnvelope> envelopes, byte[]? doc) =>
         ComputeUpTo(group, envelopes, doc, null);
 
+    /// <summary>
+    /// <see cref="Compute(string, IEnumerable{GroupEnvelope}, byte[])"/>
+    /// with the owner also frozen from ownerSeq frozen on (0: by the
+    /// checkpoints' proofs only): a wrong document the copy holds (groups
+    /// section 3.7).
+    /// </summary>
+    public static (GroupState State, IReadOnlyDictionary<string, GroupEventResult> Results) ComputeFrozen(string group, IEnumerable<GroupEnvelope> envelopes,
+        byte[]? doc, long frozen) =>
+        ComputeUpTo(group, envelopes, doc, null, null, frozen);
+
     // With upTo, each member's events only up to its seq there (or its
-    // line): a checkpoint's replay.
+    // line): a checkpoint's replay, whose proofs and caps of a day count its
+    // own events only (groups section 3.7, "Making one"). floor raises the
+    // lines (a wrong document's check: the from document's seqs); frozen
+    // freezes the owner from that ownerSeq on.
     private static (GroupState State, Dictionary<string, GroupEventResult> Results) ComputeUpTo(string group, IEnumerable<GroupEnvelope> envelopes, byte[]? doc,
-        IReadOnlyDictionary<string, long>? upTo)
+        IReadOnlyDictionary<string, long>? upTo, IReadOnlyDictionary<string, long>? floor = null, long frozenFrom = 0)
     {
         var events = ReadEntries(group, envelopes);
         // Only events signed with one of their member's keys are kept
@@ -142,9 +161,13 @@ public sealed partial class GroupState
             d.Group == group && d.OwnerSeq == sel.OwnerSeq)
         {
             b = new Baseline(d, Lines(cps), sel.Id);
+            foreach (var (m, l) in floor ?? new Dictionary<string, long>())
+            {
+                b.Lines[m] = Math.Max(b.Lines.GetValueOrDefault(m), l);
+            }
         }
 
-        long frozen = 0;
+        var frozen = frozenFrom;
         var live = events;
         if (upTo is not null)
         {
@@ -342,10 +365,25 @@ public sealed partial class GroupState
             }
 
             output.Add(new Checkpoint(k.Id, os, ev.State ?? "",
-                wm.Where(kv => kv.Value >= 1).ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal)));
+                wm.Where(kv => kv.Value >= 1).ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal))
+            {
+                From = ev.From ?? "", Covered = ev.Covered ?? "",
+            });
         }
 
         return output;
+    }
+
+    /// <summary>Reads a checkpoint's envelope, without checking who signed it against the list; null when it isn't one.</summary>
+    public static Checkpoint? CheckpointOf(GroupEnvelope e)
+    {
+        ArgumentNullException.ThrowIfNull(e);
+        if (GroupEvents.Read(e) is not var (ev, _, id) || ev.Type != GroupEvents.Checkpoint || ev.Watermarks is not { } wm)
+        {
+            return null;
+        }
+
+        return new Checkpoint(id, ev.OwnerSeq ?? 0, ev.State ?? "", wm) { From = ev.From ?? "", Covered = ev.Covered ?? "" };
     }
 
     /// <summary>The checkpoints among a group's envelopes that the owner at their ownerSeq signed.</summary>
@@ -695,5 +733,110 @@ public sealed partial class GroupState
 
         var ids = covered.OrderBy(c => c.Member, StringComparer.Ordinal).ThenBy(c => c.Seq).ThenBy(c => c.Id, StringComparer.Ordinal).Select(c => c.Id);
         return (s.Document(ownerSeq), CoveredHash(ids));
+    }
+
+    /// <summary>
+    /// Checks a proof of a wrong document against the owner (groups section
+    /// 3.7): cp and its state document doc; from, the checkpoint cp's from
+    /// names, and its document fromDoc (null: cp has no from, it started from
+    /// founded); covered, the envelopes cp's covered names. own are the
+    /// copy's own events: it reads the members' keys there, and its events at
+    /// or below their member's seq in the from document. True: the replay of
+    /// the covered events alone, from fromDoc, doesn't give doc, or one of
+    /// them is out of cp's range: the owner misbehaved. Null: these make no
+    /// proof to check (a hash that isn't cp's, an event whose signature the
+    /// copy can't check yet).
+    /// </summary>
+    public static bool? WrongDocument(string group, IReadOnlyList<GroupEnvelope> own, GroupEnvelope cp, byte[] doc, GroupEnvelope? from,
+        byte[]? fromDoc, IReadOnlyList<GroupEnvelope> covered)
+    {
+        ArgumentNullException.ThrowIfNull(own);
+        ArgumentNullException.ThrowIfNull(cp);
+        ArgumentNullException.ThrowIfNull(doc);
+        ArgumentNullException.ThrowIfNull(covered);
+        if (GroupEvents.Read(cp) is not var (cev, _, _) || cev.Group != group || CheckpointOf(cp) is not { } c ||
+            StateDocument.Hash(doc) != c.State || ReadDocument(doc) is null)
+        {
+            return null;
+        }
+
+        var floor = new Dictionary<string, long>(StringComparer.Ordinal);
+        var envs = new List<GroupEnvelope>();
+        if (c.From.Length == 0 && from is null)
+        {
+            fromDoc = null;
+        }
+        else if (c.From.Length > 0 && from is not null && fromDoc is not null)
+        {
+            if (CheckpointOf(from) is not { } f || f.Id != c.From || StateDocument.Hash(fromDoc) != f.State ||
+                ReadDocument(fromDoc) is not { } d || d.Group != group || d.OwnerSeq != f.OwnerSeq)
+            {
+                return null;
+            }
+
+            foreach (var m in d.Members)
+            {
+                floor[m.Id] = m.Seq;
+            }
+
+            foreach (var (m, w) in f.Watermarks)
+            {
+                floor[m] = Math.Max(floor.GetValueOrDefault(m), w);
+            }
+
+            envs.Add(from);
+        }
+        else
+        {
+            return null;
+        }
+
+        var evs = ReadEntries(group, covered);
+        if (evs.Count != covered.Count)
+        {
+            return null; // an event covered twice, of another group, or not well formed
+        }
+
+        var ids = evs.OrderBy(k => k.Event.Member, StringComparer.Ordinal).ThenBy(k => k.Event.Seq).ThenBy(k => k.Id, StringComparer.Ordinal)
+            .Select(k => k.Id);
+        if (CoveredHash(ids) != c.Covered)
+        {
+            return null;
+        }
+
+        // The copy's events at or below the from document's seqs: the keys,
+        // and what the replay from that document reads of the members.
+        foreach (var e in own)
+        {
+            if (GroupEvents.Read(e) is var (ev, _, _) && ev.Type != GroupEvents.Checkpoint && ev.Seq <= floor.GetValueOrDefault(ev.Member))
+            {
+                envs.Add(e);
+            }
+        }
+
+        var keys = MemberKeys([.. ReadEntries(group, envs), .. evs]);
+        if (evs.Any(k => !keys[k.Event.Member].Contains(k.Event.Signer)))
+        {
+            return null; // signed with a key the copy doesn't hold yet
+        }
+
+        if (evs.Any(k => !c.Watermarks.TryGetValue(k.Event.Member, out var w) || k.Event.Seq > w ||
+            k.Event.Seq <= floor.GetValueOrDefault(k.Event.Member)))
+        {
+            return true;
+        }
+
+        var (s, _) = ComputeUpTo(group, [.. envs, .. covered], fromDoc, c.Watermarks, floor);
+        byte[] got;
+        try
+        {
+            got = s.Document(c.OwnerSeq);
+        }
+        catch (InvalidOperationException)
+        {
+            return true; // over 512 KiB: no document of theirs
+        }
+
+        return ReadDocument(got) is not { } a || ReadDocument(doc) is not { } b || !a.Bytes().AsSpan().SequenceEqual(b.Bytes());
     }
 }
