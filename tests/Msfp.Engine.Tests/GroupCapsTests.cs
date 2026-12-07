@@ -134,6 +134,50 @@ public sealed class GroupCapsTests
         }
     }
 
+    // A recent ban of the owner's doesn't hold its checkpoint up (groups
+    // section 3.7, decision 18): its target is raised up to the ban's
+    // lastSeq, its last 30 days included, so that the ban is replayed in the
+    // document.
+    [Fact]
+    public async Task CheckpointRecentBan()
+    {
+        var net = new Network();
+        var clock = new FakeTime(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var (a, b, n, g) = await TrioAsync(net, clock);
+        using var _a = a;
+        using var _b = b;
+        using var _n = n;
+        for (var i = 0; i < 20; i++)
+        {
+            await a.Engine.SetGroupSettingsAsync(g.Id, $"Family {i}", GroupSettings.Default);
+        }
+
+        await SettleAsync(a, b, n);
+        clock.Advance(TimeSpan.FromDays(31));
+        var bId = MemberNamed(await b.Engine.GroupAsync(g.Id), "B");
+        var (s, _) = GroupState.Compute(g.Id, await EnvelopesAsync(b, g.Id));
+        var now = clock.GetUtcNow().ToUnixTimeSeconds();
+        var notes = Enumerable.Range(0, 2)
+            .Select(i => b.Engine.SignGroupEventForTest(g.Id, new GroupEvent { Type = "x-note", Seq = s.Highest(bId) + 1 + i, Date = now })).ToList();
+        foreach (var c in new[] { a, n })
+        {
+            await c.Engine.ReceiveAsync(g.Id, notes, [], "", default);
+        }
+
+        a.Engine.CheckpointAbove = 10;
+        await a.Engine.BanAsync(g.Id, bId);
+        await SettleAsync(a, n);
+        var sel = GroupState.Selected(GroupState.Checkpoints(g.Id, await EnvelopesAsync(a, g.Id)));
+        Assert.NotNull(sel);
+        Assert.Equal(s.Highest(bId) + 2, sel.Watermarks.GetValueOrDefault(bId));
+        foreach (var c in new[] { a, n })
+        {
+            var r = await c.Store.ReadAsync(async tx => await ((IGroupsTx)tx).GroupAsync(g.Id), default);
+            Assert.Null(r!.Wrong);
+            Assert.Equal(2, (await c.Engine.GroupAsync(g.Id)).Members.Count);
+        }
+    }
+
     // The owner sums the list up in a checkpoint once it keeps too many
     // events above the line: the members take it with its state document
     // from group-sync, keep of what it retires only what a copy keeps, and

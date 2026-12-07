@@ -50,12 +50,16 @@ public sealed partial class MsfpEngine
         Compute(g.Id, KeptEvents(g).Select(Envelope), DocOf(g), FrozenOf(g)).Results.Values.Count(r => r.Verdict is not (GroupVerdict.Retired or GroupVerdict.Forged));
 
     // The watermarks of this server's next checkpoint, the members in the
-    // order they are raised: the owner first, with all its events (its
-    // checkpoint takes the next ownerSeq, so its document has every owner
-    // event before it), then the members with the most events above their
-    // line. A member's watermark is its last seq before a gap, an event not
-    // replayed, two at one seq, or one dated within the last 30 days. None
-    // when the owner's events aren't all replayed.
+    // order they are raised: the owner first (after the targets it needs,
+    // below), with all its events (its checkpoint takes the next ownerSeq,
+    // so its document has every owner event before it), then the members
+    // with the most events above their line. A member's watermark is its
+    // last seq before a gap, an event not replayed, two at one seq, or one
+    // dated within the last 30 days; a ban or an admin's removal below a
+    // watermark raises its target up to its lastSeq, its last 30 days
+    // included, and the target comes before it in the order (groups section
+    // 3.7, decision 18): it is ready only once those events are replayed.
+    // None when the owner's events aren't all replayed.
     private static (List<string> Order, Dictionary<string, long> Marks) CheckpointMarks(GroupState s, IReadOnlyDictionary<string, GroupEventResult> results,
         DateTimeOffset now)
     {
@@ -78,15 +82,110 @@ public sealed partial class MsfpEngine
             }
         }
 
+        // Whether a member's events above its line up to seq are all there,
+        // one at each seq, and replayed.
+        bool Reaches(string m, long seq)
+        {
+            for (var q = s.Line(m) + 1; q <= seq; q++)
+            {
+                if (bySeq[(m, q)].ToList() is not [{ Verdict: GroupVerdict.Counted or GroupVerdict.Refused }])
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        // Per raised member, the targets its cuts below its mark raise; a
+        // target that can't be raised lowers the member's mark below the cut,
+        // and caps it there for good (so that this ends).
+        var needs = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var capped = new Dictionary<string, long>(StringComparer.Ordinal);
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            needs.Clear();
+            foreach (var m in marks.Keys.Order(StringComparer.Ordinal).ToList())
+            {
+                for (var q = s.Line(m) + 1; q <= marks[m] && !changed; q++)
+                {
+                    var ev = bySeq[(m, q)].First().Event;
+                    if (!IsCut(ev) || ev.Target == m)
+                    {
+                        continue;
+                    }
+
+                    var target = ev.Target!;
+                    var last = ev.LastSeq!.Value;
+                    if (last > Math.Max(marks.GetValueOrDefault(target), s.Line(target)))
+                    {
+                        changed = true;
+                        if ((!capped.TryGetValue(target, out var c) || last <= c) && Reaches(target, last))
+                        {
+                            marks[target] = last;
+                        }
+                        else
+                        {
+                            marks[m] = capped[m] = q - 1;
+                            if (marks[m] <= s.Line(m))
+                            {
+                                marks.Remove(m);
+                            }
+                        }
+                    }
+                    else if (last > s.Line(target))
+                    {
+                        (needs.TryGetValue(m, out var l) ? l : needs[m] = []).Add(target);
+                    }
+                }
+
+                if (changed)
+                {
+                    break;
+                }
+            }
+        }
+
         if (s.Highest(s.Owner) > Math.Max(marks.GetValueOrDefault(s.Owner), s.Line(s.Owner)))
         {
             return ([], []);
         }
 
-        var order = marks.Keys.OrderByDescending(m => m == s.Owner).ThenByDescending(m => marks[m] - s.Line(m))
-            .ThenBy(m => m, StringComparer.Ordinal).Take(CheckpointMembers).ToList();
-        return (order, marks);
+        var byRank = marks.Keys.OrderByDescending(m => m == s.Owner).ThenByDescending(m => marks[m] - s.Line(m))
+            .ThenBy(m => m, StringComparer.Ordinal);
+        // Each member after the targets it needs: a first part of the order
+        // is a checkpoint whose cuts are all ready.
+        var order = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        void Visit(string m)
+        {
+            if (!seen.Add(m))
+            {
+                return;
+            }
+
+            foreach (var t in needs.GetValueOrDefault(m) ?? [])
+            {
+                Visit(t);
+            }
+
+            order.Add(m);
+        }
+
+        foreach (var m in byRank)
+        {
+            Visit(m);
+        }
+
+        return (order.Take(CheckpointMembers).ToList(), marks);
     }
+
+    // Whether an event takes away its target's events after its lastSeq,
+    // and waits for them: a ban or an admin's removal (groups section 3.5).
+    private static bool IsCut(GroupEvent ev) =>
+        ev.LastSeq is not null && ev.Target is not null &&
+        (ev.Type == GroupEvents.Banned || (ev.Type == GroupEvents.Admin && ev.On == false));
 
     // Signs this server's checkpoint of a group it owns, keeps it with its
     // state document, drops what it retires, and passes it on: the members
