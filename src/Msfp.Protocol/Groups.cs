@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -439,14 +440,81 @@ public static class GroupEvents
             return null;
         }
 
-        var key = Base64UrlText.Decode(ev.Signer, 32);
         var sig = Base64UrlText.Decode(e.Signature, 64);
-        if (key is null || sig is null || !Ed25519Strict.Verify(key, Labeled(EventLabel, b), sig))
+        if (sig is null)
         {
             return null;
         }
 
-        return (ev, b, Id(b));
+        var id = SHA256.HashData(b);
+        var h = SHA256.HashData([.. id, .. sig]);
+        var seen = (BinaryPrimitives.ReadUInt128LittleEndian(h), BinaryPrimitives.ReadUInt128LittleEndian(h.AsSpan(16)));
+        if (!VerifiedEvents.Has(seen))
+        {
+            var key = Base64UrlText.Decode(ev.Signer, 32);
+            if (key is null || !Ed25519Strict.Verify(key, Labeled(EventLabel, b), sig))
+            {
+                return null;
+            }
+
+            VerifiedEvents.Add(seen);
+        }
+
+        return (ev, b, Base64UrlText.Encode(id));
+    }
+
+    // The events whose signature verified, by a hash of their ID and
+    // signature: a group's whole list is read again on every change, and a
+    // signature verifies the same each time. Two generations of at most
+    // MaxVerifiedEvents each: when the newer is full it becomes the older,
+    // and what is read again moves back to the newer, so that the cache
+    // stays bounded and keeps what is in use.
+    private static readonly SeenSet VerifiedEvents = new();
+
+    private const int MaxVerifiedEvents = 1 << 18;
+
+    private sealed class SeenSet
+    {
+        private readonly Lock _lock = new();
+        private HashSet<(UInt128, UInt128)> _cur = [];
+        private HashSet<(UInt128, UInt128)> _old = [];
+
+        public bool Has((UInt128, UInt128) k)
+        {
+            lock (_lock)
+            {
+                if (_cur.Contains(k))
+                {
+                    return true;
+                }
+
+                if (_old.Contains(k))
+                {
+                    Put(k);
+                    return true;
+                }
+
+                return false;
+            }
+        }
+
+        public void Add((UInt128, UInt128) k)
+        {
+            lock (_lock)
+            {
+                Put(k);
+            }
+        }
+
+        private void Put((UInt128, UInt128) k)
+        {
+            if (_cur.Count >= MaxVerifiedEvents)
+            {
+                (_old, _cur) = (_cur, []);
+            }
+
+            _cur.Add(k);
+        }
     }
 
     /// <summary>

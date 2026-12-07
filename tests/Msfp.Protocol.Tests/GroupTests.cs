@@ -372,4 +372,24 @@ public sealed class GroupTests
             Assert.Equal(cm, s.MemberByKey(Base64UrlText.Encode(c2.Public())));
         }
     }
+
+    // A verified event is remembered by its ID and signature together: the
+    // same payload with another signature is checked again, and refused.
+    [Fact]
+    public void VerifiedEventsCache()
+    {
+        var a = MsfpKey.Generate();
+        var other = MsfpKey.Generate();
+        var aId = Base64UrlText.Encode(a.Public());
+        var (good, _) = GroupEvents.Sign(a, new GroupEvent
+        {
+            Type = GroupEvents.Founded, Signer = aId, Member = aId, Seq = 1, Date = 1800000000, OwnerSeq = 1, Name = "F",
+            Settings = GroupSettings.Default, Nonce = Base64UrlText.Encode(new byte[16]),
+        });
+        Assert.NotNull(GroupEvents.Read(good));
+        Assert.NotNull(GroupEvents.Read(good));
+        var b = Base64UrlText.Decode(good.Event)!;
+        var forged = new GroupEnvelope { Event = good.Event, Signature = Base64UrlText.Encode(other.Sign([.. Encoding.UTF8.GetBytes("msfp-group-event-1\n"), .. b])) };
+        Assert.Null(GroupEvents.Read(forged));
+    }
 }

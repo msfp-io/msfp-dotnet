@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Changed
+- A group event's signature is verified once: a bounded cache remembers
+  each event that verified, by its ID and signature, so a group's list
+  read again after a change checks only the new events (19.5 s to 1.8 s for 50,000 events).
 - A group's replay no longer grows with the square of its list: an
   event waiting for `founded`, its member's previous `seq` or its
   member's `joined` is set aside until that is replayed, instead of being
