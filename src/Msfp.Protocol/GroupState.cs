@@ -384,13 +384,55 @@ public sealed partial class GroupState
         }
 
         var results = new Dictionary<string, GroupEventResult>(StringComparer.Ordinal);
+        // The events are in ID order, and each round replays the lowest ready
+        // one. One that waits for founded, for its member's previous seq or
+        // for its member's joined is set aside until that is replayed: nothing
+        // else makes it ready, and nothing before those checks in Step can
+        // change meanwhile. The others still waiting are tried again each
+        // round. Before, each round tried every event again from the first, a
+        // cost in the square of the list.
+        var tried = Enumerable.Range(0, events.Count).ToList(); // again each round, in order
+        var woken = new PriorityQueue<int, int>(); // set aside, now ready to try
+        var forFounded = new List<int>();
+        var forSeq = new Dictionary<(string, long), List<int>>();
+        var forJoined = new Dictionary<string, List<int>>(StringComparer.Ordinal);
         for (var final = false; ;)
         {
             var progressed = false;
-            foreach (var k in events)
+            var again = new List<int>();
+            var j = 0;
+            while (j < tried.Count || woken.Count > 0)
             {
-                if (k.Done || s.Step(k, bySeq, final) is not { } r)
+                int i;
+                if (woken.TryPeek(out var w0, out _) && (j == tried.Count || w0 < tried[j]))
                 {
+                    i = woken.Dequeue();
+                }
+                else
+                {
+                    i = tried[j++];
+                }
+
+                var k = events[i];
+                var before = s.Seq(k.Event.Member);
+                if (s.Step(k, bySeq, final) is not { } r)
+                {
+                    switch (s._wait)
+                    {
+                        case Wait.Founded:
+                            forFounded.Add(i);
+                            break;
+                        case Wait.Seq:
+                            Add(forSeq, (k.Event.Member, k.Event.Seq), i);
+                            break;
+                        case Wait.Joined:
+                            Add(forJoined, k.Event.Member, i);
+                            break;
+                        default:
+                            again.Add(i);
+                            break;
+                    }
+
                     continue;
                 }
 
@@ -402,9 +444,33 @@ public sealed partial class GroupState
                     next.Add(k.Event, k.Id, s);
                 }
 
+                // What this replay makes ready.
+                if (s.Id.Length > 0)
+                {
+                    forFounded.ForEach(x => woken.Enqueue(x, x));
+                    forFounded.Clear();
+                }
+
+                for (var q = before + 2; q <= s.Seq(k.Event.Member) + 1; q++)
+                {
+                    if (forSeq.Remove((k.Event.Member, q), out var l))
+                    {
+                        l.ForEach(x => woken.Enqueue(x, x));
+                    }
+                }
+
+                foreach (var m in new[] { k.Event.Member, k.Event.NewMember })
+                {
+                    if (m is not null && s._everMember.Contains(m) && forJoined.Remove(m, out var l))
+                    {
+                        l.ForEach(x => woken.Enqueue(x, x));
+                    }
+                }
+
                 break; // again from the lowest ID
             }
 
+            tried = [.. again, .. tried.Skip(j)];
             if (!progressed)
             {
                 if (final)
@@ -448,12 +514,37 @@ public sealed partial class GroupState
         return ev.Statement is { } st && Text(st, "oldKey") == cur && Text(st, "newKey") == ev.Signer && VerifiedRotation(st) is not null;
     }
 
+    private static void Add<TKey>(Dictionary<TKey, List<int>> d, TKey key, int i)
+        where TKey : notnull
+    {
+        if (!d.TryGetValue(key, out var l))
+        {
+            d[key] = l = [];
+        }
+
+        l.Add(i);
+    }
+
+    // What the last Step that gave null waited for, when Replay sets the
+    // event aside for it: founded, its member's event at its seq - 1, or its
+    // member's joined.
+    private enum Wait
+    {
+        None,
+        Founded,
+        Seq,
+        Joined,
+    }
+
+    private Wait _wait;
+
     // Replays one event: null when it isn't replayed at this turn, because
     // it isn't ready, or its rules don't hold now while other events may
     // count (with final, it is refused instead).
     private (GroupVerdict Verdict, string Reason)? Step(Entry k, ILookup<(string, long), Entry> bySeq, bool final)
     {
         var (ev, id) = (k.Event, k.Id);
+        _wait = Wait.None;
         if (ev.Type == GroupEvents.Founded)
         {
             if (Id.Length > 0)
@@ -479,6 +570,7 @@ public sealed partial class GroupState
 
         if (Id.Length == 0 || ev.Seq > Seq(ev.Member) + 1)
         {
+            _wait = Id.Length == 0 ? Wait.Founded : Wait.Seq;
             return null; // pending: the founded event, or the member's earlier events
         }
 
@@ -496,6 +588,7 @@ public sealed partial class GroupState
 
         if (!_everMember.Contains(ev.Member))
         {
+            _wait = Wait.Joined;
             return null; // pending: its joined hasn't counted yet
         }
 
