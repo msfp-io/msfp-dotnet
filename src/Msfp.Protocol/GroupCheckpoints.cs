@@ -135,7 +135,6 @@ public sealed partial class GroupState
         var keys = MemberKeys(events);
         var forged = events.Where(k => !keys[k.Event.Member].Contains(k.Event.Signer)).ToList();
         events = events.Where(k => keys[k.Event.Member].Contains(k.Event.Signer)).ToList();
-        var capRank = CapRanks(events);
 
         var cps = CheckpointsOf(events, keys);
         Baseline? b = null;
@@ -168,6 +167,12 @@ public sealed partial class GroupState
             }
         }
 
+        // A checkpoint's replay counts its own events only toward the caps
+        // of a day and the proofs: never a retired one, nor one above its
+        // watermarks (groups section 3.7, "Making one").
+        var proofEvents = upTo is null ? events : live;
+        var capRank = CapRanks(proofEvents);
+
         // Overflow counts events under their member's key in force, not
         // taken away by a revoked: the replay's keys say which, so the
         // replay starts again with the overflow they give, as with the cuts.
@@ -176,7 +181,7 @@ public sealed partial class GroupState
         var (s, results, next) = Replay(live, cuts, capRank, rules);
         for (var round = 1; round < MaxRounds; round++)
         {
-            var over = OverflowDays(events, s.InForce);
+            var over = OverflowDays(proofEvents, s.InForce);
             if (next.SameAs(cuts) && SameDays(over, rules.Overflow))
             {
                 break;
@@ -202,7 +207,10 @@ public sealed partial class GroupState
                 if (g.Count() > 1)
                 {
                     twice.Add(g.Key);
-                    s.Exclude(g.Key.Member, "equivocation");
+                    if (upTo is null)
+                    {
+                        s.Exclude(g.Key.Member, "equivocation");
+                    }
                 }
             }
 

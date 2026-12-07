@@ -105,4 +105,47 @@ public sealed class CheckpointTests
         var (plain, _) = GroupState.Compute(group, [.. valid, Env(cpEvent)], null);
         Assert.Equal(full.Members.Keys.Order(StringComparer.Ordinal), plain.Members.Keys.Order(StringComparer.Ordinal));
     }
+
+    // A checkpoint's document counts proofs among its own events only
+    // (groups section 3.7, "Making one"; decisions 15 and 17): B overflows
+    // the day after its watermark, which takes it out of the state, not out
+    // of the document; and the covered events alone give that document.
+    [Fact]
+    public void CheckpointDocumentOwnProofsOnly()
+    {
+        var a = MsfpKey.Generate();
+        var b = MsfpKey.Generate();
+        var aId = Base64UrlText.Encode(a.Public());
+        var bId = Base64UrlText.Encode(b.Public());
+        const long day = 1800000000 - (1800000000 % 86400);
+        var (founded, g) = GroupEvents.Sign(a, new GroupEvent
+        {
+            Type = GroupEvents.Founded, Signer = aId, Member = aId, Seq = 1, Date = day, OwnerSeq = 1, Name = "F",
+            Settings = GroupSettings.Default, Nonce = Base64UrlText.Encode(new byte[16]),
+        });
+        var (joined, _) = GroupEvents.Sign(a, new GroupEvent
+        {
+            Group = g, Type = GroupEvents.Joined, Signer = aId, Member = aId, Seq = 2, Date = day, OwnerSeq = 2, NewMember = bId, Name = "B",
+        });
+        var envs = new List<GroupEnvelope> { founded, joined };
+        for (long i = 0; i < 103; i++)
+        {
+            // B's first two events on the first day, the rest the next: one too many.
+            var (env, _) = GroupEvents.Sign(b, new GroupEvent
+            {
+                Group = g, Type = i >= 2 ? "note" : GroupEvents.Profile, Signer = bId, Member = bId, Seq = i + 1,
+                Date = i >= 2 ? day + 86400 + i : day + 3600, Name = "B",
+            });
+            envs.Add(env);
+        }
+
+        var (full, _) = GroupState.Compute(g, envs);
+        Assert.Contains(bId, full.Excluded);
+        var wm = new Dictionary<string, long>(StringComparer.Ordinal) { [aId] = 2, [bId] = 2 };
+        var (doc, covered) = GroupState.CheckpointDocument(g, envs, null, wm, 3);
+        Assert.Empty(StateDocument.Read(doc).Out);
+        var (alone, coveredAlone) = GroupState.CheckpointDocument(g, envs[..4], null, wm, 3);
+        Assert.Equal(doc, alone);
+        Assert.Equal(covered, coveredAlone);
+    }
 }

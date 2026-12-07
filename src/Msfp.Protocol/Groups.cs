@@ -137,12 +137,15 @@ public sealed record GroupEvent
     /// <summary>checkpoint's covered: SHA-256 of the IDs of the events it covers, base64url.</summary>
     public string? Covered { get; init; }
 
+    /// <summary>checkpoint's from: the ID of the checkpoint whose state document it started from; null: founded.</summary>
+    public string? From { get; init; }
+
     // The members this version reads; any other is ignored, whatever it holds.
     private static readonly string[] Known =
     [
         "group", "type", "signer", "member", "seq", "date", "ownerSeq", "asOf", "name", "settings", "nonce", "encryptionKey",
         "nextCommitment", "newMember", "target", "on", "lastSeq", "reason", "ban", "keepPairings", "statement", "watermarks", "state",
-        "covered",
+        "covered", "from",
     ];
 
     /// <summary>The payload's bytes: compact JSON, the members in the order of groups section 3.1's and 3.3's tables.</summary>
@@ -170,7 +173,7 @@ public sealed record GroupEvent
             });
         }
 
-        o.String("state", State).String("covered", Covered);
+        o.String("state", State).String("covered", Covered).String("from", From);
     });
 
     /// <summary>
@@ -216,6 +219,7 @@ public sealed record GroupEvent
             NewMember = o.GetString("newMember"), Target = o.GetString("target"), On = o.GetBool("on"), LastSeq = o.GetInteger("lastSeq"),
             Reason = o.GetString("reason"), Ban = o.GetString("ban"), KeepPairings = o.GetBool("keepPairings"),
             Statement = o.GetObject("statement"), Watermarks = watermarks, State = o.GetString("state"), Covered = o.GetString("covered"),
+            From = o.GetString("from"),
         };
     }
 }

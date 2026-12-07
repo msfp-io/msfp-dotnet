@@ -43,6 +43,14 @@
   checkpoint changed, or the value isn't its own) is answered as if
   absent. Before, a caller that selected another checkpoint got only the
   first 500 events and missed the rest.
+- Checkpoints for the wrong-document proof (msfp-spec efb38d0 and
+  2cc4330, decisions 14, 15 and 17; groups 3.7), as msfp-go. A
+  `checkpoint` names the one it started from in `from` (`GroupEvent.From`).
+  Its document counts proofs and the caps of a day among its own events
+  only: an overflow above the watermarks takes its member out in the
+  replays that follow, not in the document, and no retired event counts
+  in it. Finding, passing on and fetching the proof itself (`proofs`,
+  `group-proof`) isn't here yet.
 - MSFP Media's owner's decisions 14 to 19 of 2026-11-29 (vectors from
   msfp-media 1e50e99): a requested `versionId`, in `play` and in a music
   queue entry, may be any string; one that names none of the copies,

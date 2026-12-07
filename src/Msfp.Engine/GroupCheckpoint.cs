@@ -138,6 +138,7 @@ public sealed partial class MsfpEngine
                         Group = id, Type = GroupEvents.Checkpoint, Signer = Base64UrlText.Encode(key.Public()), Member = g.Me,
                         Seq = s.Highest(g.Me) + 1, Date = Math.Max(Now().ToUnixTimeSeconds(), s.LastDate(g.Me)), OwnerSeq = s.OwnerSeq + 1,
                         Watermarks = wm, State = StateDocument.Hash(state), Covered = covered,
+                        From = s.SelectedCheckpoint.Length > 0 ? s.SelectedCheckpoint : null,
                     };
                     GroupEnvelope env;
                     string eid;
