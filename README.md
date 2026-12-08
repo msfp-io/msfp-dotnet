@@ -17,7 +17,8 @@ the two shipped stores) and hands the engine the requests peers send it;
 it writes none of the protocol itself.
 
 - The protocol: [msfp-io/msfp-spec](https://github.com/msfp-io/msfp-spec),
-  version 0 as revised by proposals 16, 17 and 19, still a draft until
+  version 0 as revised by proposals 16, 17 and 19 (on main, not released
+  yet: 20 too), still a draft until
   version 1 ([spec/v0](https://github.com/msfp-io/msfp-spec/tree/main/spec/v0)).
   0.9.0-preview and later speak it; 0.8.x-preview speaks the draft as
   revised by proposals 16 and 17 alone, which doesn't talk with it on
