@@ -319,6 +319,16 @@ individual relation (or accepts its ask), `EndIndividualAsync` ends it
 (the link stays while a group holds it), and `BlockPeerAsync` ends the
 link and keeps the peer away from every group.
 
+On main, not released yet (MSFP's proposal 20): a member that signs
+more than 100 events in one UTC day, or more than 10 profiles, is out
+from that day on, and a copy keeps the extra event as the proof. Once
+the owner's server keeps more than 50,000 events, it signs a
+`checkpoint`, and copies replay from the selected checkpoint's state
+document (`GroupState.Compute` with a document) instead of from the
+first event. `group-sync` carries the checkpoint and its document and
+pages with a cursor. A checkpoint whose document is wrong proves that
+the owner misbehaved, and any copy can check it.
+
 ## The example
 
 [examples/ShareFolder](examples/ShareFolder) is a small host, msfp-go's
