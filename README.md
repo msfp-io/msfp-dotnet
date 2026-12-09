@@ -17,8 +17,8 @@ the two shipped stores) and hands the engine the requests peers send it;
 it writes none of the protocol itself.
 
 - The protocol: [msfp-io/msfp-spec](https://github.com/msfp-io/msfp-spec),
-  version 0 as revised by proposals 16, 17 and 19 (on main, not released
-  yet: 20 too), still a draft until
+  version 0 as revised by proposals 16, 17, 19 and 20 (from
+  0.12.0-preview), still a draft until
   version 1 ([spec/v0](https://github.com/msfp-io/msfp-spec/tree/main/spec/v0)).
   0.9.0-preview and later speak it; 0.8.x-preview speaks the draft as
   revised by proposals 16 and 17 alone, which doesn't talk with it on
@@ -41,7 +41,7 @@ it writes none of the protocol itself.
   This library follows the same design as the Go engine,
   [msfp-go](https://github.com/msfp-io/msfp-go), in .NET's own style.
 
-**Status: 0.11.0-preview**, published on NuGet as previews (`Msfp.Engine`,
+**Status: 0.12.0-preview**, published on NuGet as previews (`Msfp.Engine`,
 `Msfp.Protocol`, `Msfp.Describe`) as each version is tagged; before 1.0
 the API may change. The protocol layer is complete
 and passes every test vector of MSFP version 0. The engine pairs (keys,
@@ -319,7 +319,7 @@ individual relation (or accepts its ask), `EndIndividualAsync` ends it
 (the link stays while a group holds it), and `BlockPeerAsync` ends the
 link and keeps the peer away from every group.
 
-On main, not released yet (MSFP's proposal 20): a member that signs
+From 0.12.0-preview (MSFP's proposal 20): a member that signs
 more than 100 events in one UTC day, or more than 10 profiles, is out
 from that day on, and a copy keeps the extra event as the proof. Once
 the owner's server keeps more than 50,000 events, it signs a
@@ -387,7 +387,8 @@ design (the spec's api/) and change together, but their numbers have
 drifted apart. Since msfp-go's 0.9.0, which has no .NET release of its
 own, msfp-dotnet's minor is one behind: 0.9.0-preview is msfp-go 0.10.0
 (proposal 19), 0.10.x-preview is msfp-go 0.11.x, patch for patch
-(0.10.2-preview is 0.11.2), and 0.11.x-preview is msfp-go 0.12.x. Each
+(0.10.2-preview is 0.11.2), 0.11.x-preview is msfp-go 0.12.x, and
+0.12.x-preview is msfp-go 0.13.x. Each
 changelog says what its release matches.
 The library's version is separate from the protocol's: from 0.4.0-preview
 it speaks MSFP version 0, groups included; 0.2.0-preview and before speak

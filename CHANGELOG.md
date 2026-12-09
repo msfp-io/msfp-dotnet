@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.12.0-preview (2026-12-09): overflow as a proof, checkpoints, faster groups
+
+Matches msfp-go v0.13.0.
 
 ### Changed
 - A group event's signature is verified once: a bounded cache remembers
