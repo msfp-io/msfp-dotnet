@@ -125,6 +125,9 @@ public enum MsfpError
     /// <summary>No rotation waits for the operator.</summary>
     NoPending,
 
+    /// <summary>The key waiting isn't the one the operator compared.</summary>
+    PendingChanged,
+
     /// <summary>The key is another peer's.</summary>
     KeyTaken,
 

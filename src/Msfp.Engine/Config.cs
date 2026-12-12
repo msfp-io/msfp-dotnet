@@ -147,7 +147,7 @@ public sealed record MsfpConfig
     /// </summary>
     public ISheetEncoder? SheetEncoder { get; init; }
 
-    /// <summary>This server's own cap on what peers play here; 0, by default, for none.</summary>
+    /// <summary>This server's own cap on what peers play here; 0, by default, for none. <see cref="MsfpEngine.SetMaxBitrate"/> changes it.</summary>
     public int MaxBitrateKbps { get; init; }
 
     /// <summary>

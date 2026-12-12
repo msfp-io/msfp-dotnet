@@ -724,7 +724,7 @@ public sealed partial class MsfpEngine
         // 6 and 7. The bitrate cap (0: none), and the deliveries MSFP itself
         // refuses, or what is served: the baseline's streams left unchanged
         // when within it, the targets left out the baseline's.
-        var kbps = @in.BitrateCap(_cfg.MaxBitrateKbps, Generous(p).BitrateKbps);
+        var kbps = @in.BitrateCap(Volatile.Read(ref _maxKbps), Generous(p).BitrateKbps);
         var enc = _cfg.Encoders ?? new Encoders();
         var (served, refused) = Serve(@in, chosen.Copy, audio, kbps, enc);
         if (refused is not null)

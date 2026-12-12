@@ -228,11 +228,13 @@ public sealed partial class MsfpEngine
     /// This server's operator confirming a peer's pending new key, after
     /// comparing its fingerprint with the other operator (MSFP
     /// core section 12.3, case 4): it becomes the peer's key, and the peer is sent a
-    /// hello at once.
+    /// hello at once. <paramref name="fingerprint"/> is the one the operator
+    /// compared (<see cref="PeerView.Pending"/>): a newer statement may have
+    /// put another key in its place meanwhile, and then nothing is confirmed.
     /// </summary>
     /// <exception cref="MsfpException"><see cref="MsfpError.NotFound"/>, <see cref="MsfpError.Suspended"/>,
-    /// <see cref="MsfpError.NoPending"/>, <see cref="MsfpError.KeyTaken"/>.</exception>
-    public async Task<PeerView> ConfirmRotationAsync(string id, CancellationToken ct = default)
+    /// <see cref="MsfpError.NoPending"/>, <see cref="MsfpError.PendingChanged"/>, <see cref="MsfpError.KeyTaken"/>.</exception>
+    public async Task<PeerView> ConfirmRotationAsync(string id, string fingerprint, CancellationToken ct = default)
     {
         var events = new List<MsfpEvent>();
         var now = NowSecond();
@@ -248,6 +250,11 @@ public sealed partial class MsfpEngine
             if (p.Pending is not { Old: { } old, New: { } pendingNew } pending || !Keys.Same(old, p.Key))
             {
                 throw new MsfpException(MsfpError.NoPending);
+            }
+
+            if (Keys.Fingerprint(pendingNew) != fingerprint)
+            {
+                throw new MsfpException(MsfpError.PendingChanged);
             }
 
             if (await KeyTakenAsync(tx, p, pendingNew).ConfigureAwait(false))

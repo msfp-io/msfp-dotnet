@@ -27,7 +27,7 @@
 //   server             this server's fingerprint and next key
 //   rotate [key]       move this server to its next key (or to this exported key)
 //   stolen [key|none]  revoke this server's key and rotate ("none": without the next key, every pairing ends)
-//   confirm <id>       accept a peer's new key, after comparing fingerprints
+//   confirm <id> <fp>  accept a peer's new key, the one whose fingerprint was compared
 //   address <url>      move this server (listen there too, so it reaches itself)
 //   uncallable on|off  this server can't be called (behind a router), or can again
 //   offer <id>         share the folder with a peer
@@ -222,7 +222,8 @@ for (Console.Write("> "); await NextLineAsync() is { } line; Console.Write("> ")
                 Console.WriteLine($"key revoked; rotated to the next key: {rotated}");
                 break;
             case "confirm":
-                Console.WriteLine("new key confirmed: " + (await engine.ConfirmRotationAsync(arg)).Fingerprint);
+                var (confirmPeer, confirmFingerprint) = arg.IndexOf(' ') is var sp and >= 0 ? (arg[..sp], arg[(sp + 1)..]) : (arg, "");
+                Console.WriteLine("new key confirmed: " + (await engine.ConfirmRotationAsync(confirmPeer, confirmFingerprint)).Fingerprint);
                 break;
             case "address":
                 await engine.SetAddressAsync(arg);
@@ -395,7 +396,7 @@ for (Console.Write("> "); await NextLineAsync() is { } line; Console.Write("> ")
                 break;
             default:
                 Console.WriteLine("code [note] | preview <code> | redeem <code> | accept <id> | peers | check <id> | end <id> | server | " +
-                    "rotate [key] | stolen [key|none] | confirm <id> | address <url> | uncallable on|off | offer <id> | local <id> on|off | " +
+                    "rotate [key] | stolen [key|none] | confirm <id> <fingerprint> | address <url> | uncallable on|off | offer <id> | local <id> on|off | " +
                     "limits <id> <n>... | want <id> | titles <id> | play <id> <key> | download <id> <key> | late <download> <ms> | previews <id> <key> | " +
                     "stop <playback> | rescan | group-create <name> | groups | invite <group> | pair <group> <mail> | " +
                     "refuse <group> <mail> | join-accept <group> <peer> | admin <group> <member> | ban <group> <member> | dissolve <group> | group-offer <group> | group-local <group> on|off | auto <group> on|off | leave <group> | quit");

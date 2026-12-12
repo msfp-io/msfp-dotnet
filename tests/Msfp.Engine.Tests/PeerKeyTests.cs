@@ -65,9 +65,9 @@ public sealed class PeerKeyTests
         res = await SendAsync(b, next, "rotate", Rotations.SignRotation(next, current, null, now).Body());
         Assert.Equal(409, res.Status);
         net.Remove(a.Host); // the confirming hello can't reach A: no matter
-        var v = await b.Engine.ConfirmRotationAsync(onB.Id);
+        var v = await b.Engine.ConfirmRotationAsync(onB.Id, third.Fingerprint);
         Assert.Equal(third.Fingerprint, v.Fingerprint);
-        await Assert.ThrowsAsync<MsfpException>(() => b.Engine.ConfirmRotationAsync(onB.Id));
+        await Assert.ThrowsAsync<MsfpException>(() => b.Engine.ConfirmRotationAsync(onB.Id, third.Fingerprint));
     }
 
     [Fact]

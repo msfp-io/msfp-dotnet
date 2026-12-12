@@ -338,6 +338,23 @@ public sealed class Prober
     public async Task<Probe> ProbeAsync(string path, CancellationToken ct)
     {
         using var f = OpenRegular(path);
+        return await ProbeOpenedAsync(f, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// <see cref="ProbeAsync(string, CancellationToken)"/> of a file the caller
+    /// opened (and checked: nothing is opened again by its path, so the file
+    /// read is the one checked). It must be a regular file; it stays open, read
+    /// from its start whatever its position.
+    /// </summary>
+    public async Task<Probe> ProbeFileAsync(FileStream file, CancellationToken ct)
+    {
+        using var f = Adopt(file);
+        return await ProbeOpenedAsync(f, ct).ConfigureAwait(false);
+    }
+
+    private async Task<Probe> ProbeOpenedAsync(Opened f, CancellationToken ct)
+    {
         var head = new byte[MediaTypes.SniffSize];
         int n;
         try
@@ -350,6 +367,11 @@ public sealed class Prober
         }
 
         var mediaType = MediaTypes.Sniff(head.AsSpan(0, n));
+        if (mediaType.Length == 0)
+        {
+            mediaType = MediaTypes.AfterId3(f.Handle, head.AsSpan(0, n));
+        }
+
         var demuxer = MediaTypes.Demuxer(mediaType);
         if (demuxer.Length == 0)
         {
@@ -395,6 +417,24 @@ public sealed class Prober
         }
 
         using var f = OpenRegular(path);
+        await ReadFramesOfAsync(f, pr, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The frame read (<see cref="ReadFramesAsync(string, Probe, CancellationToken)"/>) of a file the caller opened (<see cref="ProbeFileAsync"/>).</summary>
+    public async Task ReadFramesFileAsync(FileStream file, Probe pr, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(pr);
+        if (!pr.NeedsFrames())
+        {
+            return;
+        }
+
+        using var f = Adopt(file);
+        await ReadFramesOfAsync(f, pr, ct).ConfigureAwait(false);
+    }
+
+    private async Task ReadFramesOfAsync(Opened f, Probe pr, CancellationToken ct)
+    {
         var demuxer = MediaTypes.Demuxer(pr.MediaType);
         if (demuxer.Length == 0)
         {
@@ -592,7 +632,7 @@ public sealed class Prober
 
     // A file opened read-only after its checks: the real path a regular
     // file, the handle open on that very file.
-    private sealed class Opened(SafeFileHandle handle, string real, long size) : IDisposable
+    private sealed class Opened(SafeFileHandle handle, string real, long size, bool owned = true) : IDisposable
     {
         public SafeFileHandle Handle { get; } = handle;
 
@@ -604,7 +644,28 @@ public sealed class Prober
             ? "/proc/" + Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + "/fd/" + Handle.DangerousGetHandle().ToString()
             : Real;
 
-        public void Dispose() => Handle.Dispose();
+        // The caller's file (Adopt) stays open.
+        public void Dispose()
+        {
+            if (owned)
+            {
+                Handle.Dispose();
+            }
+        }
+    }
+
+    // A file the caller opened, as it is: a regular file (on Linux, checked
+    // on the handle), left open.
+    private static Opened Adopt(FileStream file)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+        var h = file.SafeFileHandle;
+        if (OperatingSystem.IsWindows() ? !file.CanSeek : FStat(h) is not { } st || (st.Mode & 0xF000) != 0x8000)
+        {
+            throw new DescribeException(DescribeError.NotRegular, "not a regular file");
+        }
+
+        return new Opened(h, file.Name, RandomAccess.GetLength(h), owned: false);
     }
 
     // Resolves path's links and opens the real file read-only: it must be a

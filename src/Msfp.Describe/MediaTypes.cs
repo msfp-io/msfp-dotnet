@@ -1,4 +1,5 @@
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace Msfp.Describe;
 
@@ -214,9 +215,20 @@ public static class MediaTypes
         return count >= 3;
     }
 
-    // The media type of a file that starts with an ID3v2 tag: what follows
-    // it when b holds it, else audio/mpeg.
+    // The media type of a file that starts with an ID3v2 tag: the audio
+    // frames that follow it; "" when none does, or when the tag runs past b
+    // (AfterId3 reads past it). Anything else after a tag (a concat list, a
+    // playlist: ffmpeg skips the tag before it guesses a type) is never
+    // taken for MP3.
     private static string Id3Type(ReadOnlySpan<byte> b)
+    {
+        var size = Id3Size(b);
+        return size >= b.Length ? "" : ElementaryAudio(b[size..]);
+    }
+
+    // The length of the ID3v2 tag b starts with, its footer included (b
+    // holds 10 bytes at least).
+    private static int Id3Size(ReadOnlySpan<byte> b)
     {
         var size = 10 + (((b[6] & 0x7f) << 21) | ((b[7] & 0x7f) << 14) | ((b[8] & 0x7f) << 7) | (b[9] & 0x7f));
         if ((b[5] & 0x10) != 0)
@@ -224,12 +236,40 @@ public static class MediaTypes
             size += 10; // a footer
         }
 
-        if (size < b.Length && ElementaryAudio(b[size..]) is { Length: > 0 } t)
+        return size;
+    }
+
+    /// <summary>
+    /// The media type of a file whose first bytes (<paramref name="head"/>,
+    /// as <see cref="Sniff"/> got them) start with an ID3v2 tag longer than
+    /// head (a large cover picture): the audio frames that follow it, read
+    /// from <paramref name="file"/>; "" for anything else.
+    /// </summary>
+    public static string AfterId3(SafeFileHandle file, ReadOnlySpan<byte> head)
+    {
+        if (!head.StartsWith("ID3"u8) || head.Length < 10)
         {
-            return t;
+            return "";
         }
 
-        return "audio/mpeg";
+        var size = Id3Size(head);
+        if (size < head.Length)
+        {
+            return "";
+        }
+
+        var b = new byte[SniffSize];
+        int n;
+        try
+        {
+            n = RandomAccess.Read(file, b, size);
+        }
+        catch (IOException)
+        {
+            return "";
+        }
+
+        return ElementaryAudio(b.AsSpan(0, n));
     }
 
     private static readonly int[] Mp3Kbps = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];

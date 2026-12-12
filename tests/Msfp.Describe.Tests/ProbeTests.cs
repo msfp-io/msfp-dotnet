@@ -74,6 +74,40 @@ public class ProbeTests
         Assert.DoesNotContain(dir, e.Message, StringComparison.Ordinal);
     }
 
+    // ProbeFileAsync reads the file the caller holds open, whatever its
+    // position: the file at its path replaced since is not read; a device
+    // is refused.
+    [Fact]
+    public async Task ProbesTheFileOpened()
+    {
+        var (p, dir) = Bed();
+        var path = Path.Combine(Path.GetTempPath(), "describe-open-" + Guid.NewGuid().ToString("N") + ".mkv");
+        File.Copy(Path.Combine(dir, "with-font.mkv"), path);
+        try
+        {
+            using var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            f.Position = 100;
+            // Its path now names a playlist: the open file is still the clip.
+            File.Move(path, path + ".old");
+            File.WriteAllText(path, "#EXTM3U\n#EXT-X-ENDLIST\n");
+            var pr = await p.ProbeFileAsync(f, TestContext.Current.CancellationToken);
+            Assert.Equal("video/matroska", pr.MediaType);
+            await p.ReadFramesFileAsync(f, pr, TestContext.Current.CancellationToken);
+            Assert.True(f.CanRead); // still the caller's, open
+            if (OperatingSystem.IsLinux())
+            {
+                using var dev = new FileStream("/dev/null", FileMode.Open, FileAccess.Read);
+                var e = await Assert.ThrowsAsync<DescribeException>(() => p.ProbeFileAsync(dev, TestContext.Current.CancellationToken));
+                Assert.Equal(DescribeError.NotRegular, e.Kind);
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(path + ".old");
+        }
+    }
+
     [Fact]
     public async Task RefusesAFifo()
     {

@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+Matches msfp-go v0.14.2.
+
+### Added
+- `Prober.ProbeFileAsync` and `ReadFramesFileAsync`: a probe of a file the
+  caller opened and checked (a `FileStream`, left open), nothing opened
+  again by its path (a file swapped in at the path between the check and
+  the probe was probed instead). The file is read from its start whatever
+  its position.
+- `MsfpEngine.SetMaxBitrate`: this server's own cap on what peers play
+  here (`MsfpConfig.MaxBitrateKbps`) changed while the engine runs; it was
+  read at start only.
+
+### Changed
+- `MsfpEngine.ConfirmRotationAsync(id, fingerprint)` takes the fingerprint
+  the operator compared: a newer rotation statement could put another key
+  in the pending one's place between the comparison and the confirmation,
+  and that key was confirmed. Another key waiting now answers
+  `MsfpError.PendingChanged`, nothing confirmed.
+
+### Security
+- `MediaTypes.Sniff` no longer takes a file that starts with an ID3v2 tag
+  for MP3 whatever follows the tag: audio frames must follow it, else the
+  type is "" (ffmpeg skips such a tag before it guesses a type, so a
+  concat list or a playlist behind one was read as such). A tag longer
+  than the bytes sniffed is read past by `MediaTypes.AfterId3`, which
+  `Prober.ProbeAsync` uses: an MP3 with a large cover picture still probes.
+
 ## v0.12.1-preview (2026-12-11): a newcomer's leave heard
 
 Matches msfp-go v0.13.0, with v0.14.1 and v0.14.2's fixes of a leave.

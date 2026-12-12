@@ -68,6 +68,16 @@ namespace Msfp;
 public sealed partial class MsfpEngine : IDisposable
 {
     private readonly MsfpConfig _cfg;
+
+    // MsfpConfig.MaxBitrateKbps, or SetMaxBitrate's since.
+    private int _maxKbps;
+
+    /// <summary>
+    /// Changes this server's own cap on what peers play here
+    /// (<see cref="MsfpConfig.MaxBitrateKbps"/>; 0 for none, below 0 taken as 0):
+    /// plays started from then on are held to it.
+    /// </summary>
+    public void SetMaxBitrate(int kbps) => Volatile.Write(ref _maxKbps, Math.Max(kbps, 0));
     private readonly ILogger _log;
     private readonly IStore _store;
     private readonly ISealer _sealer;
@@ -91,6 +101,7 @@ public sealed partial class MsfpEngine : IDisposable
     private MsfpEngine(MsfpConfig cfg, ISealer sealer)
     {
         _cfg = cfg;
+        _maxKbps = Math.Max(cfg.MaxBitrateKbps, 0);
         _log = cfg.Logger!;
         _store = cfg.Store;
         _sealer = sealer;

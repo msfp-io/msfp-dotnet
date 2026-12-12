@@ -770,6 +770,18 @@ public sealed class PlaybackTests
         Assert.Equal((2, 8000, 0), (started.Count, started[0].MaxBitrateKbps, started[1].MaxBitrateKbps));
     }
 
+    // The server's own cap changed while it runs (SetMaxBitrate) holds the
+    // plays started from then on.
+    [Fact]
+    public async Task MaxBitrateChanged()
+    {
+        var h = HostKit.FilmHost();
+        using var s = await Sharing.StartAsync(h);
+        s.A.Engine.SetMaxBitrate(5000);
+        await s.B.Engine.PlayAsync(s.OnB, new PlayRequest { Title = Film, MaxBitrateKbps = 12000 });
+        Assert.Equal(5000, Assert.Single(h.Starts()).MaxBitrateKbps);
+    }
+
     // A signed 404 not-found on a part's call sends a hello at once while
     // this server can be called too (MSFP core section 9.2), at most once a
     // minute to a peer: so a peer that ended the pairing while this one was

@@ -135,14 +135,17 @@ public sealed class KeyTests
         // The operator confirms, after the 10 seconds between two rotates to
         // a peer whose answer was pending.
         clock.Advance(TimeSpan.FromSeconds(11));
-        v = await b.Engine.ConfirmRotationAsync(aOnB);
+        // Another key than the one compared (a newer statement in between):
+        // nothing confirmed.
+        Assert.Equal(MsfpError.PendingChanged, (await Assert.ThrowsAsync<MsfpException>(() => b.Engine.ConfirmRotationAsync(aOnB, ka.Fingerprint))).Code);
+        v = await b.Engine.ConfirmRotationAsync(aOnB, ka2.Fingerprint);
         Assert.Equal(ka2.Fingerprint, v.Fingerprint);
         Assert.Null(v.Pending);
         // B's hello reached A, which sent its rotate again: B answered rotated.
         await a.WaitAsync();
         Assert.Equal(MsfpEngine.KeyCurrent, (await a.Engine.PeerAsync(bOnA)).OurKey);
         Assert.Null((await a.Engine.ServerAsync()).RotationSince);
-        Assert.Equal(MsfpError.NoPending, (await Assert.ThrowsAsync<MsfpException>(() => b.Engine.ConfirmRotationAsync(aOnB))).Code);
+        Assert.Equal(MsfpError.NoPending, (await Assert.ThrowsAsync<MsfpException>(() => b.Engine.ConfirmRotationAsync(aOnB, ka2.Fingerprint))).Code);
         await b.Engine.CheckAsync(aOnB);
     }
 

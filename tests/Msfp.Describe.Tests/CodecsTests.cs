@@ -145,6 +145,8 @@ public class CodecsTests
         { "mpeg-ps", [0, 0, 1, 0xba, 0x44], "video/mpeg" }, { "flv", L("FLV\x01\x05"), "video/x-flv" },
         { "mp3", Mp3(), "audio/mpeg" }, { "mp3, id3", [.. L("ID3\x04\0\0\0\0\0\0"), .. Mp3()], "audio/mpeg" },
         { "aac, id3", [.. L("ID3\x04\0\0\0\0\0\0"), .. Adts()], "audio/aac" }, { "adts", Adts(), "audio/aac" },
+        { "id3, ffconcat", [.. L("ID3\x04\0\0\0\0\0\0"), .. L("ffconcat version 1.0\nfile 9\n")], "" },
+        { "id3, past head", L("ID3\x04\0\0\0\x01\0\0"), "" },
         { "one mp3 header", [0xff, 0xfb, 0x90, 0x00, 1, 2, 3], "" }, { "hls", L("#EXTM3U\n#EXT-X-ENDLIST\n"), "" },
         { "ffconcat", L("ffconcat version 1.0\nfile a.mkv\n"), "" }, { "sdp", L("v=0\no=- 0 0 IN IP4 127.0.0.1\n"), "" },
         { "asf (open)", [0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11], "" }, { "nothing", [], "" },
@@ -157,5 +159,37 @@ public class CodecsTests
         var got = MediaTypes.Sniff(head);
         Assert.True(want == got, name + ": " + got);
         Assert.True(got.Length == 0 || MediaTypes.Demuxer(got).Length > 0, name + ": no demuxer");
+    }
+
+    // A tag longer than the head is read past: MP3 frames after it are MP3,
+    // anything else nothing.
+    [Theory]
+    [InlineData("mp3", "audio/mpeg")]
+    [InlineData("ffconcat", "")]
+    public void AfterId3(string after, string want)
+    {
+        byte[] tag = [.. L("ID3\x04\0\0\0\0\x01\0"), .. new byte[128]]; // 128 bytes of tag
+        var mp3 = new byte[(417 * 2) + 4]; // MPEG-1 layer III, 128 kbit/s, 44.1 kHz: 417-byte frames
+        foreach (var i in new[] { 0, 417 })
+        {
+            mp3[i] = 0xff;
+            mp3[i + 1] = 0xfb;
+            mp3[i + 2] = 0x90;
+        }
+
+        byte[] file = [.. tag, .. after == "mp3" ? mp3 : L("ffconcat version 1.0\nfile 9\n")];
+        var path = Path.Combine(Path.GetTempPath(), "describe-id3-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllBytes(path, file);
+        try
+        {
+            using var h = File.OpenHandle(path);
+            var head = file.AsSpan(0, 60);
+            Assert.Equal("", MediaTypes.Sniff(head));
+            Assert.Equal(want, MediaTypes.AfterId3(h, head));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
     }
 }
