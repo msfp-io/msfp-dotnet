@@ -110,6 +110,27 @@ public sealed class GroupTests
         Assert.Equal([g.Id], onB.Groups);
     }
 
+    // A newcomer leaving before its profile went out (made in the
+    // background, or not yet) sends it with its leave: the members take the
+    // leave (without the profile they couldn't, and never heard of it again).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LeaveBeforeProfile(bool made)
+    {
+        var net = new Network();
+        using var a = await ServerAsync(net, "A");
+        using var b = await ServerAsync(net, "B");
+        var g = await a.Engine.CreateGroupAsync("Family");
+        b.Engine.LateJoinedForTest = made ? 2 : 1;
+        await JoinGroupAsync(a, b, g.Id);
+        await SettleAsync(a, b);
+        Assert.Equal(2, (await a.Engine.GroupAsync(g.Id)).Members.Count);
+        await b.Engine.LeaveGroupAsync(g.Id);
+        await SettleAsync(a, b);
+        Assert.Single((await a.Engine.GroupAsync(g.Id)).Members);
+    }
+
     // A ban ends the banned server's links made only through the group, and
     // its copy of the group; a member that leaves keeps its links by hand;
     // dissolving removes the group everywhere.

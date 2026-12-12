@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- A newcomer leaving a group before its profile went out (made and
+  pushed in the background once the list names it) sends its profile
+  with its leave: the members couldn't take the leave without it, and
+  kept it a member for good.
+- A leave is pushed to the members before the links only the group held
+  end: pushed in the background, it could arrive after its link ended,
+  and be refused.
+
 ## v0.12.0-preview (2026-12-09): overflow as a proof, checkpoints, faster groups
 
 Matches msfp-go v0.13.0.

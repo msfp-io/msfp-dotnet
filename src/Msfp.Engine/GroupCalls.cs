@@ -529,20 +529,23 @@ public sealed partial class MsfpEngine
         }
 
         var body = PushBody(id, events, mail);
-        Background(async ct =>
+        Background(ct => PushEachAsync(to, body, ct));
+    }
+
+    // Pushes body to each of these peers that can be called, now.
+    private async Task PushEachAsync(List<PeerRecord> to, byte[] body, CancellationToken ct)
+    {
+        foreach (var p in to.Where(p => p.Inbound == Inbound.Yes))
         {
-            foreach (var p in to.Where(p => p.Inbound == Inbound.Yes))
+            try
             {
-                try
-                {
-                    await CallAsync(p, CallGroupPush, body, ct, background: true).ConfigureAwait(false);
-                }
-                catch (MsfpException e)
-                {
-                    _log.LogDebug(e, "msfp: a group push failed: {Peer}", p.Id);
-                }
+                await CallAsync(p, CallGroupPush, body, ct, background: true).ConfigureAwait(false);
             }
-        });
+            catch (MsfpException e)
+            {
+                _log.LogDebug(e, "msfp: a group push failed: {Peer}", p.Id);
+            }
+        }
     }
 
     // Pushes a group's whole list and mail to one peer: the inviter to its
@@ -1322,6 +1325,30 @@ public sealed partial class MsfpEngine
     // its requests.
     private async Task JoinedAsync(string id, CancellationToken ct)
     {
+        if (LateJoinedForTest == 1)
+        {
+            return;
+        }
+
+        var sent = await OwnProfileAsync(id, ct).ConfigureAwait(false);
+        if (sent is null || LateJoinedForTest == 2)
+        {
+            return; // made already (a leave made it first)
+        }
+
+        await PushSoonAsync(id, [sent], [], "", ct).ConfigureAwait(false);
+        await SendRequestsAsync(id, null, ct).ConfigureAwait(false);
+    }
+
+    // A newcomer's next steps come late (the tests): 1 none run, 2 its
+    // profile made but not pushed.
+    internal int LateJoinedForTest { get; set; }
+
+    // Signs and keeps this server's profile in a group whose list names it
+    // (a newcomer's first step), the inviter's link gaining the group as a
+    // source; null when it's made already, or this server isn't a member.
+    private async Task<StoredEvent?> OwnProfileAsync(string id, CancellationToken ct)
+    {
         StoredEvent? sent = null;
         await _store.UpdateAsync(async tx =>
         {
@@ -1348,13 +1375,28 @@ public sealed partial class MsfpEngine
             await GroupsOf(tx).PutGroupAsync(g).ConfigureAwait(false);
             await RefreshLinksAsync(tx).ConfigureAwait(false);
         }, ct).ConfigureAwait(false);
-        if (sent is null)
-        {
-            return;
-        }
+        return sent;
+    }
 
-        await PushSoonAsync(id, [sent], [], "", ct).ConfigureAwait(false);
-        await SendRequestsAsync(id, null, ct).ConfigureAwait(false);
+    // This server's latest profile kept in the group; none when there is
+    // none.
+    private async Task<IReadOnlyList<StoredEvent>> KeptProfileAsync(string id, CancellationToken ct)
+    {
+        IReadOnlyList<StoredEvent> kept = [];
+        await _store.ReadAsync(async tx =>
+        {
+            var g = await GroupOfAsync(tx, id).ConfigureAwait(false);
+            for (var i = g.Events.Count - 1; i >= 0; i--)
+            {
+                var h = HeadOf(g.Events[i]);
+                if (h.Type == GroupEvents.Profile && h.Member == g.Me)
+                {
+                    kept = [g.Events[i]];
+                    return;
+                }
+            }
+        }, ct).ConfigureAwait(false);
+        return kept;
     }
 
     // Accepts, where this server accepts members by itself, the requests

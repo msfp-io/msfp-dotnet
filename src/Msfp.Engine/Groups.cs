@@ -340,7 +340,13 @@ public sealed partial class MsfpEngine
     // fixed before the event changes who they are; a banned server too
     // (groups section 7). What the event changes beyond the list runs once
     // it is committed. Errors: NotFound, NotMember, NoRight.
-    private async Task ActAsync(string id, GroupEvent ev, CancellationToken ct)
+    private Task ActAsync(string id, GroupEvent ev, CancellationToken ct) => ActAfterAsync(id, ev, [], false, ct);
+
+    // ActAsync, ev pushed after first: events of this server's already
+    // kept, which the members must have before ev (its profile before its
+    // leave); now: pushed before it returns, not in the background (a
+    // leave, before the links it ends).
+    private async Task ActAfterAsync(string id, GroupEvent ev, IReadOnlyList<StoredEvent> first, bool now, CancellationToken ct)
     {
         var to = await GroupPeersAsync(id, "", ct).ConfigureAwait(false);
         PeerRecord? banned = null;
@@ -384,7 +390,15 @@ public sealed partial class MsfpEngine
             }
         }
 
-        PushTo(to, id, [sent!], []);
+        if (now)
+        {
+            await PushEachAsync(to, PushBody(id, [.. first, sent!], []), ct).ConfigureAwait(false);
+        }
+        else
+        {
+            PushTo(to, id, [.. first, sent!], []);
+        }
+
         foreach (var f in effects)
         {
             f();
@@ -670,7 +684,16 @@ public sealed partial class MsfpEngine
         var g = await GroupAsync(id, ct).ConfigureAwait(false);
         if (!g.Joining)
         {
-            await ActAsync(id, new GroupEvent { Type = GroupEvents.Left }, ct).ConfigureAwait(false);
+            // Its profile pushed with its leave: a newcomer's (made by
+            // JoinedAsync, in the background) may not have gone out yet, and
+            // the members can't take the leave without it, nor hear of it
+            // again. Made here if JoinedAsync hasn't run; one they have
+            // already is ignored.
+            await OwnProfileAsync(id, ct).ConfigureAwait(false);
+            // Pushed now: the links only the group held end next, and a
+            // member whose link ended would refuse it.
+            await ActAfterAsync(id, new GroupEvent { Type = GroupEvents.Left }, await KeptProfileAsync(id, ct).ConfigureAwait(false), now: true, ct)
+                .ConfigureAwait(false);
         }
 
         // Not a member yet: giving up joining (groups section 2).
