@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.12.1-preview (2026-12-11): a newcomer's leave heard
+
+Matches msfp-go v0.13.0, with v0.14.1 and v0.14.2's fixes of a leave.
 
 ### Fixed
 - A newcomer leaving a group before its profile went out (made and
