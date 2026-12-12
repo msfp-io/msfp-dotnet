@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.13.0-preview (2026-12-11): confirmed rotations name their key, files probed as opened, ID3 sniffing
 
 Matches msfp-go v0.14.2.
 

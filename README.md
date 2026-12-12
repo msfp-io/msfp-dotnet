@@ -41,7 +41,7 @@ it writes none of the protocol itself.
   This library follows the same design as the Go engine,
   [msfp-go](https://github.com/msfp-io/msfp-go), in .NET's own style.
 
-**Status: 0.12.1-preview**, published on NuGet as previews (`Msfp.Engine`,
+**Status: 0.13.0-preview**, published on NuGet as previews (`Msfp.Engine`,
 `Msfp.Protocol`, `Msfp.Describe`) as each version is tagged; before 1.0
 the API may change. The protocol layer is complete
 and passes every test vector of MSFP version 0. The engine pairs (keys,
@@ -387,8 +387,8 @@ design (the spec's api/) and change together, but their numbers have
 drifted apart. Since msfp-go's 0.9.0, which has no .NET release of its
 own, msfp-dotnet's minor is one behind: 0.9.0-preview is msfp-go 0.10.0
 (proposal 19), 0.10.x-preview is msfp-go 0.11.x, patch for patch
-(0.10.2-preview is 0.11.2), 0.11.x-preview is msfp-go 0.12.x, and
-0.12.x-preview is msfp-go 0.13.x. Each
+(0.10.2-preview is 0.11.2), 0.11.x-preview is msfp-go 0.12.x,
+0.12.x-preview is msfp-go 0.13.x, and 0.13.x-preview is msfp-go 0.14.x. Each
 changelog says what its release matches.
 The library's version is separate from the protocol's: from 0.4.0-preview
 it speaks MSFP version 0, groups included; 0.2.0-preview and before speak
